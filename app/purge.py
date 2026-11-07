@@ -7,14 +7,13 @@ Responsibilities:
 - Reject unsafe, missing or unexpected files.
 - Produce structured dry-run reports.
 
-Physical file deletion is intentionally not implemented yet.
+Deletion rechecks retention and file identities before unlinking.
 """
 
 import logging
 import re
 import os
 import stat
-from unittest import result
 
 from .quarantine import fingerprint, is_within
 from datetime import datetime, timezone
@@ -177,7 +176,10 @@ class Purge:
                 return result
             current = self.journal.get(torrent_hash, source_name)
             meta = current.get("metadata") or {}
-            output = Path(current["output"])
+            output = Path(current.get("output") or "")
+            if output.is_absolute() and not output.exists() and not output.is_symlink():
+                result["reason"] = "Published output missing; archived original retained for review"
+                return result
             if (not meta.get("promoted") or output.resolve() != output
                     or not output.is_file() or output.parent != resolved_source.parent
                     or list(fingerprint(output)) != meta.get("verified")):

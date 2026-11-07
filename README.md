@@ -12,6 +12,13 @@ then archives each converted original under the configured quarantine directory,
 verified output using the original basename (preserving MP4 extension case), and marks the
 torrent complete. Each move refuses to overwrite and can be reconciled after a restart.
 Seven days after archival, cleanup verifies both the archived and published file identities.
+Retention is checked first, so missing outputs do not trigger cleanup warnings before expiry.
+Expired entries that fail inspection move to protected `cleanup_review`: originals, fingerprints,
+retention deadlines and retirement history remain intact. A reason is recorded and logged once;
+existing cleanup failure notifications are not repeated. These entries cannot be automatically
+reprocessed or purged, even if an output later reappears. An operator must verify the output and
+archive identities and explicitly reconcile the entry before it can return to `quarantined`.
+Missing output alone never authorizes deleting an archived original.
 Conflicts, incomplete selections, shared files and API failures block finalization.
 
 Set `retire_all_completed: true` to retire all eligible torrents. Otherwise use

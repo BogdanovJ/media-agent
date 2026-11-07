@@ -41,7 +41,7 @@ def process_file(h, src, cfg, journal, root):
         if job["reason"] != "Output does not meet the Samsung MP4 profile" or not (job.get("metadata") or {}).get("work"):
             return
         status = "interrupted"
-    if status in ("validated", "quarantined", "purging", "purged"):
+    if status in ("validated", "quarantined", "cleanup_review", "purging", "purged"):
         return
     if not src.is_file():
         journal.put(h, str(src), "missing", reason="Source not found")

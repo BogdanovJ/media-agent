@@ -19,6 +19,7 @@ JOB_STATUSES = {
     "missing",
     "interrupted",
     "quarantined",
+    "cleanup_review",
     "purged",
     "purging",
 }
@@ -28,7 +29,7 @@ NOTIFICATION_EVENTS = {
 }
 
 
-PROTECTED_STATUSES = {"quarantined", "purging", "purged"}
+PROTECTED_STATUSES = {"quarantined", "cleanup_review", "purging", "purged"}
 
 
 RETRYABLE_STATUSES = {
@@ -349,7 +350,7 @@ class Journal:
                         excluded.metadata,
                         jobs.metadata
                     )
-                WHERE jobs.status NOT IN ('quarantined', 'purging', 'purged')
+                WHERE jobs.status NOT IN ('quarantined', 'cleanup_review', 'purging', 'purged')
                 """,
                 (
                     torrent_hash,

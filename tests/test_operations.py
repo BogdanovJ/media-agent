@@ -187,3 +187,116 @@ def test_updated_pack_is_not_retired_without_hash_approval(journal, tmp_path, mo
     app_main.process_torrent(qbit, dict(hash=torrent_hash, save_path=str(tmp_path)), cfg, journal)
     retire.assert_not_called()
     assert source.exists() and output.exists()
+
+
+def completed_retirement(journal, torrent_hash, source, output):
+    from app.quarantine import fingerprint
+    meta = dict(promoted=True, verified=list(fingerprint(output)))
+    with journal.db:
+        journal.db.execute('INSERT INTO retirements VALUES (?,?,?,?)',
+                           (torrent_hash, str(source.parent), json.dumps([str(source)]), 'completed'))
+        journal.db.execute('UPDATE jobs SET metadata=? WHERE torrent_hash=?',
+                           (json.dumps(meta), torrent_hash))
+    journal.event(torrent_hash, '', 'torrent_retired')
+
+
+def test_missing_promoted_output_waits_for_retention(journal, quarantined, caplog):
+    cfg, h, source, output, target = quarantined
+    completed_retirement(journal, h, source, output)
+    output.unlink()
+    assert cleanup_expired(cfg, journal) == 0
+    assert journal.status(h, str(source)) == 'quarantined'
+    assert target.exists()
+    assert not caplog.records
+    assert not journal.db.execute("SELECT 1 FROM events WHERE event='cleanup_failed'").fetchone()
+
+
+@pytest.mark.parametrize('failure', ['missing', 'changed', 'symlink', 'missing_archive'])
+def test_expired_publication_requires_review_once(journal, quarantined, caplog, failure):
+    from app.purge import Purge
+    cfg, h, source, output, target = quarantined
+    completed_retirement(journal, h, source, output)
+    expire(journal, source)
+    before = journal.get(h, str(source))
+    if failure == 'missing':
+        output.unlink()
+    elif failure == 'changed':
+        output.write_bytes(b'changed-output!')
+    elif failure == 'symlink':
+        output.unlink()
+        output.symlink_to(target)
+    else:
+        target.unlink()
+    assert cleanup_expired(cfg, journal) == 0
+    assert cleanup_expired(cfg, journal) == 0
+    after = journal.get(h, str(source))
+    assert after['status'] == 'cleanup_review'
+    for field in ('output', 'metadata', 'source_sha256', 'source_size', 'purge_after'):
+        assert after[field] == before[field]
+    assert len(caplog.records) == 1
+    assert 'reason=' in caplog.text
+    assert journal.db.execute("SELECT COUNT(*) FROM events WHERE event='cleanup_review'").fetchone()[0] == 1
+    assert journal.db.execute("SELECT COUNT(*) FROM notification_outbox WHERE event='cleanup_failed'").fetchone()[0] == 1
+    with pytest.raises(ValueError, match='protected'):
+        journal.put(h, str(source), 'queued')
+    with pytest.raises(ValueError, match='not quarantined'):
+        Purge(cfg['download_root'], cfg['quarantine_root'], journal).delete_expired(h, str(source), enabled=True)
+    assert target.exists() == (failure != 'missing_archive')
+
+
+def test_existing_cleanup_failure_is_reconciled_without_renotifying(journal, quarantined, caplog):
+    cfg, h, source, output, target = quarantined
+    completed_retirement(journal, h, source, output)
+    journal.event(h, str(source), 'cleanup_failed', 'old warning')
+    output.unlink()
+    expire(journal, source)
+    cleanup_expired(cfg, journal)
+    cleanup_expired(cfg, journal)
+    assert journal.status(h, str(source)) == 'cleanup_review'
+    assert target.exists()
+    assert len(caplog.records) == 1
+    assert journal.db.execute("SELECT COUNT(*) FROM notification_outbox WHERE event='cleanup_failed'").fetchone()[0] == 1
+
+
+def test_completed_valid_publication_can_still_purge(journal, quarantined):
+    cfg, h, source, output, target = quarantined
+    completed_retirement(journal, h, source, output)
+    expire(journal, source)
+    assert cleanup_expired(cfg, journal) == 1
+    assert output.read_bytes() == b'verified-output'
+    assert not target.exists()
+
+
+def test_review_transaction_failure_keeps_quarantine(journal, quarantined, monkeypatch):
+    from app.cleanup import _require_review
+    cfg, h, source, output, target = quarantined
+    def fail(*args, **kwargs):
+        raise RuntimeError('journal unavailable')
+    monkeypatch.setattr(journal, '_insert_event', fail)
+    with pytest.raises(RuntimeError, match='journal unavailable'):
+        _require_review(journal, h, str(source), 'missing output')
+    assert journal.status(h, str(source)) == 'quarantined'
+    assert target.exists()
+
+
+def test_same_path_missing_promoted_mp4_is_protected(journal, quarantined):
+    cfg, h, source, output, target = quarantined
+    completed_retirement(journal, h, source, output)
+    with journal.db:
+        journal.db.execute('UPDATE jobs SET output=? WHERE torrent_hash=?', (str(source), h))
+    expire(journal, source)
+    cleanup_expired(cfg, journal)
+    assert journal.status(h, str(source)) == 'cleanup_review'
+    assert target.exists()
+
+
+def test_incomplete_publication_is_not_reconciled(journal, quarantined):
+    cfg, h, source, output, target = quarantined
+    completed_retirement(journal, h, source, output)
+    with journal.db:
+        journal.db.execute("UPDATE retirements SET state='torrent_retired'")
+    expire(journal, source)
+    output.unlink()
+    cleanup_expired(cfg, journal)
+    assert journal.status(h, str(source)) == 'quarantined'
+    assert target.exists()
