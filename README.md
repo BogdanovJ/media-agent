@@ -97,11 +97,19 @@ kubectl -n media-agent exec deploy/media-agent -- python -m app.notification_sta
 
 Grafana shows pending, delivered, and retried messages, pending age, job states, lifecycle switches, and polling status. Retried counts indicate possible duplicates, not proven duplicates. Alerts cover delayed notifications, unavailable metrics, and interrupted purges. **An external fallback alert channel is not configured**: Prometheus/Alertmanager rules alone do not send email or another message. The journal audit and Grafana are the available fallback views.
 
+## Automation
+
+Dependabot opens weekly PRs for Python dependencies, the Dockerfile base image, and GitHub Actions. Patch and minor updates auto-merge after the `CI` check is green; major updates stay open for review. Enable **Allow auto-merge** on the repository and protect `main` with a required status check named `CI`.
+
+Pushes to `main` that change the image contents publish an ARM64 image to GHCR as both `lifecycle-<shortsha>` and floating `main`, then prune older `lifecycle-*` package versions (keeps the newest 10).
+
+In `homeLab`, Renovate tracks `ghcr.io/bogdanovj/media-agent:main@sha256:…` with digest automerge (same pattern as vkget). After `main` moves, Renovate updates the digest pin and Flux rolls the deployment. App dependency majors still need a human merge in this repository first.
+
 ## Release procedure
 
 First review both repositories, the retirement list, and credentials. Check the configured retirement policy. Back up the journal with SQLite's online backup facility or while the pod is stopped; copying only a live WAL database file is not a reliable backup.
 
-Application validation:
+For routine dependency bumps, Dependabot + CI + publish + homeLab Renovate cover the path above. For manual application changes, validate locally:
 
 ```bash
 cd /Users/jay/Projects/media-agent
@@ -112,15 +120,16 @@ git diff --check
 git diff
 ```
 
-After review, commit the application changes, then build/push the **ARM64** image before pushing the enabled GitOps configuration. Confirm Docker is signed into GHCR with push permission. The planned tag must match the deployment and must not be reused for different code:
+After review, commit and push the application changes to `main`. CI publishes the ARM64 image (`lifecycle-<shortsha>` and `main`). Prefer that path over a local build. A manual push is still possible if needed:
 
 ```bash
 cd /Users/jay/Projects/media-agent
 docker buildx build --platform linux/arm64 \
-  -t ghcr.io/bogdanovj/media-agent:lifecycle-$(git rev-parse --short HEAD) --push .
+  -t ghcr.io/bogdanovj/media-agent:lifecycle-$(git rev-parse --short HEAD) \
+  -t ghcr.io/bogdanovj/media-agent:main --push .
 ```
 
-Before the GitOps commit/push:
+GitOps digest updates for the running pin are normally Renovate PRs in `homeLab`. For a manual GitOps change, validate before push:
 
 ```bash
 cd /Users/jay/Projects/homeLab
@@ -130,7 +139,7 @@ git diff --check
 git diff
 ```
 
-Pushing `homeLab` lets Flux reconcile the enabled settings. Do not push it before the image exists. After rollout, check the pod, `/metrics`, the Prometheus target, Grafana dashboard **Media Agent — lifecycle and delivery**, and notification audit. Confirm the running image digest matches the release before considering rollout complete.
+Do not push `homeLab` before the image digest exists on GHCR. After rollout, check the pod, `/metrics`, the Prometheus target, Grafana dashboard **Media Agent — lifecycle and delivery**, and notification audit. Confirm the running image digest matches the release before considering rollout complete.
 
 Emergency stop: scale the deployment to zero for immediate intervention, then set all three lifecycle flags false and restore the read-only media mount in GitOps. Flux can undo manual scaling, so persist the stop in GitOps. Changing flags or rolling back does not restore files already purged.
 
