@@ -101,7 +101,7 @@ Grafana shows pending, delivered, and retried messages, pending age, job states,
 
 Dependabot opens weekly PRs for Python dependencies, the Dockerfile base image, and GitHub Actions. Patch and minor updates auto-merge after the `CI` check is green; major updates stay open for review. Enable **Allow auto-merge** on the repository and protect `main` with a required status check named `CI`.
 
-Pushes to `main` that change the image contents publish an ARM64 image to GHCR as both `lifecycle-<shortsha>` and floating `main`, then prune older `lifecycle-*` package versions (keeps the newest 10).
+Pushes to `main` that change the image contents publish an ARM64 image to GHCR as both `lifecycle-<shortsha>` and floating `main`, then prune older `lifecycle-*` package versions (keeps the newest 10). If Publish fails with `permission_denied: read_package`, grant this repository **Write** under the GHCR package’s **Manage Actions access** settings, then re-run the workflow.
 
 In `homeLab`, Renovate tracks `ghcr.io/bogdanovj/media-agent:main@sha256:…` with digest automerge (same pattern as vkget). After `main` moves, Renovate updates the digest pin and Flux rolls the deployment. App dependency majors still need a human merge in this repository first.
 
