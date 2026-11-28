@@ -1,0 +1,122 @@
+name: Publish
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - Dockerfile
+      - pyproject.toml
+      - app/**
+      - config/**
+      - .github/workflows/publish.yml
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  publish:
+    name: Publish ARM64 image
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set image tags
+        id: meta
+        run: |
+          SHORT_SHA="$(git rev-parse --short HEAD)"
+          echo "short_sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+          echo "lifecycle_tag=lifecycle-${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+          echo "image=ghcr.io/bogdanovj/media-agent" >> "$GITHUB_OUTPUT"
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/arm64
+          push: true
+          tags: |
+            ${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.lifecycle_tag }}
+            ${{ steps.meta.outputs.image }}:main
+
+      - name: Prune old lifecycle package versions
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PACKAGE_NAME: media-agent
+          KEEP: "10"
+        run: |
+          set -euo pipefail
+
+          versions_json="$(gh api \
+            -H "Accept: application/vnd.github+json" \
+            "/user/packages/container/${PACKAGE_NAME}/versions" \
+            --paginate)"
+
+          mapfile -t version_ids < <(
+            printf '%s\n' "$versions_json" | python3 -c '
+          import json, sys
+
+          keep = int('"${KEEP}"')
+          raw = sys.stdin.read().strip()
+          if not raw:
+              raise SystemExit(0)
+
+          # gh --paginate may concatenate multiple JSON arrays
+          chunks = []
+          decoder = json.JSONDecoder()
+          idx = 0
+          while idx < len(raw):
+              while idx < len(raw) and raw[idx].isspace():
+                  idx += 1
+              if idx >= len(raw):
+                  break
+              obj, end = decoder.raw_decode(raw, idx)
+              chunks.append(obj)
+              idx = end
+
+          versions = []
+          for chunk in chunks:
+              if isinstance(chunk, list):
+                  versions.extend(chunk)
+              else:
+                  versions.append(chunk)
+
+          lifecycle = []
+          for version in versions:
+              tags = (version.get("metadata") or {}).get("container", {}).get("tags") or []
+              if any(tag.startswith("lifecycle-") for tag in tags):
+                  lifecycle.append(version)
+
+          lifecycle.sort(key=lambda item: item.get("updated_at") or item.get("created_at") or "", reverse=True)
+          for version in lifecycle[keep:]:
+              print(version["id"])
+          '
+          )
+
+          if [ "${#version_ids[@]}" -eq 0 ]; then
+            echo "No old lifecycle versions to prune."
+            exit 0
+          fi
+
+          for version_id in "${version_ids[@]}"; do
+            echo "Deleting package version ${version_id}"
+            gh api \
+              --method DELETE \
+              -H "Accept: application/vnd.github+json" \
+              "/user/packages/container/${PACKAGE_NAME}/versions/${version_id}"
+          done
