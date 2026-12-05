@@ -2,13 +2,18 @@
 import json
 from collections import Counter
 import os
+import shutil
 from datetime import timedelta
 from pathlib import Path
 
-from .paths import checked, final_path, legacy_path, sources, work_dir
+from .paths import checked, final_path, legacy_path, library_final, library_source, sources, work_dir
 from .qbit import READY_STATES
 from .quarantine import Quarantine, fingerprint, utcnow
 from .safe_move import move_no_replace
+
+
+SEEDING_STATES = frozenset({"seeding_pending", "seeding_relocated"})
+RETIREMENT_STATES = frozenset({"retirement_pending", "torrent_retired"})
 
 
 def verify(path, identity):
@@ -29,6 +34,16 @@ def paths(job, h, root, quarantine):
     elif output not in (work_dir(root, h, src) / "output.mp4", legacy_path(src), final):
         raise ValueError("Unexpected validated output")
     return src, output, final, archive
+
+
+def _job_ready_for_publish(job, src):
+    if not job:
+        raise ValueError(f"Incomplete media job: {src}")
+    if job["status"] == "validated":
+        return
+    if job["status"] == "quarantined" and (job.get("metadata") or {}).get("relocated"):
+        return
+    raise ValueError(f"Incomplete media job: {src}")
 
 
 def plan_retirement(torrent, entries, journal, root, archive):
@@ -55,7 +70,69 @@ def plan_retirement(torrent, entries, journal, root, archive):
     return [str(src) for src in selected]
 
 
-def completion_summary(files):
+def _physical_original(root, archive, h, library_path, meta=None):
+    lib = Path(library_path)
+    if lib.is_file():
+        return lib
+    if meta and meta.get("relocated"):
+        relocated = Path(meta["relocated"])
+        if relocated.is_file():
+            return relocated
+    expected = _expected_relocated(root, archive, h, lib)
+    if expected.is_file():
+        return expected
+    raise ValueError(f"Original missing: {library_path}")
+
+
+def _verified_playable(job, relocated):
+    output = Path(job["output"])
+    if output.is_file():
+        return output
+    if job["action"] == "copy" and relocated.is_file():
+        return relocated
+    library = Path((job.get("metadata") or {}).get("library") or "")
+    if library.is_file():
+        return library
+    raise ValueError(f"Validated output missing: {output}")
+
+
+def plan_keep_seeding(torrent, entries, journal, root, archive):
+    root = Path(root).resolve()
+    archive = Path(archive).resolve()
+    h = torrent["hash"]
+    physical = sources(torrent, entries, root, archive)
+    selected = [library_source(src, root, archive) for src in physical]
+    destinations = set()
+    if len(selected) < 2:
+        raise ValueError("Keep-seeding requires multiple videos")
+    for src in selected:
+        job = journal.get(h, str(src))
+        _job_ready_for_publish(job, src)
+        final = library_final(src, root, archive)
+        key = str(final).casefold()
+        if key in destinations:
+            raise ValueError(f"Torrent filename collision: {final}")
+        destinations.add(key)
+        meta = job["metadata"]
+        original = _physical_original(root, archive, h, src, meta)
+        verify(original, meta["original"])
+        playable = _verified_playable(job, original)
+        verify(playable, meta["verified"])
+        if (
+            final not in (src, Path(job["output"]), playable)
+            and os.path.lexists(final)
+            and not meta.get("promoted")
+            and not (meta.get("library") and Path(meta["library"]) == final)
+        ):
+            raise FileExistsError(final)
+        if src.is_file() and original != src:
+            raise ValueError(f"Archive collision: {src}")
+        expected = _expected_relocated(root, archive, h, src)
+        if src.is_file() and expected.exists() and expected != original:
+            raise FileExistsError(expected)
+    return [str(src) for src in selected]
+
+def completion_summary(files, *, kept_seeding=False):
     actions = {"copy": "already compatible", "remux": "remuxed", "transcode": "transcoded"}
     counts = Counter()
     for file in files:
@@ -65,15 +142,22 @@ def completion_summary(files):
         counts[label] += 1
     steps = ", ".join(f"{count} {label.replace('output', 'outputs') if count > 1 else label}" for label, count in counts.items())
     names = [Path(file["source"]).name for file in files]
-    sources = ", ".join(names[:3])
+    sources_text = ", ".join(names[:3])
     if len(names) > 3:
-        sources += f" (+{len(names)-3} more)"
-    archived = sum(file["status"] == "quarantined" for file in files)
-    result = "Torrent retired"
-    if archived:
-        unit = "original" if archived == 1 else "originals"
-        result += f" · {archived} {unit} archived for 7 days"
-    return f"Source: {sources}\nProgress: scanned → {steps} → verified\n{result}"
+        sources_text += f" (+{len(names)-3} more)"
+    if kept_seeding:
+        archived = sum(1 for file in files if (file.get("metadata") or {}).get("relocated"))
+        result = "Kept seeding"
+        if archived:
+            unit = "original" if archived == 1 else "originals"
+            result += f" · {archived} {unit} under quarantine"
+    else:
+        archived = sum(1 for file in files if file["status"] == "quarantined")
+        result = "Torrent retired"
+        if archived:
+            unit = "original" if archived == 1 else "originals"
+            result += f" · {archived} {unit} archived for 7 days"
+    return f"Source: {sources_text}\nProgress: scanned → {steps} → verified\n{result}"
 
 
 def finalize_torrent(qbit, torrent, journal, download_root, quarantine_root, *,
@@ -88,6 +172,8 @@ def finalize_torrent(qbit, torrent, journal, download_root, quarantine_root, *,
     row = db.execute("SELECT state,sources,save_path FROM retirements WHERE torrent_hash=?", (h,)).fetchone()
     if row and row[0] == "completed":
         return
+    if row and row[0] in SEEDING_STATES:
+        raise ValueError("Torrent is in keep-seeding flow")
     if row:
         state, manifest, save_path = row
         selected = json.loads(manifest)
@@ -163,3 +249,164 @@ def finalize_torrent(qbit, torrent, journal, download_root, quarantine_root, *,
         db.execute("UPDATE retirements SET state='completed' WHERE torrent_hash=?", (h,))
         files = [journal.get(h, name) for name in selected]
         journal._insert_event(h, "", "done", completion_summary(files))
+
+
+def _expected_relocated(root, quarantine_root, h, library_path):
+    relative = Path(library_path).resolve().relative_to(Path(root).resolve())
+    return checked(Path(quarantine_root).resolve() / h.lower() / relative, Path(root).resolve())
+
+
+def _link_or_copy(source, destination):
+    destination = Path(destination)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    if destination.exists() or destination.is_symlink():
+        raise FileExistsError(destination)
+    try:
+        os.link(source, destination, follow_symlinks=False)
+    except OSError:
+        shutil.copy2(source, destination)
+
+
+def publish_keep_seeding(qbit, torrent, journal, download_root, quarantine_root, *,
+                         finalize_enabled=False, allow_torrent_retirement=False):
+    if not finalize_enabled:
+        raise PermissionError("Finalization is disabled")
+    if not allow_torrent_retirement:
+        raise PermissionError("Torrent retirement requires an explicit policy opt-in")
+    root = Path(download_root).resolve()
+    archive = Path(quarantine_root).resolve()
+    h = torrent["hash"]
+    db = journal.db
+    row = db.execute("SELECT state,sources,save_path FROM retirements WHERE torrent_hash=?", (h,)).fetchone()
+    if row and row[0] in RETIREMENT_STATES:
+        raise ValueError("Torrent is in retirement flow")
+    if row and row[0] == "completed":
+        selected = plan_keep_seeding(torrent, qbit.files(h), journal, root, archive)
+        previous = json.loads(row[1])
+        if set(selected) == set(previous) and all(
+            (journal.get(h, name) or {}).get("status") == "done" for name in selected
+        ):
+            return
+        with db:
+            db.execute(
+                "UPDATE retirements SET sources=?, save_path=?, state='seeding_pending' WHERE torrent_hash=?",
+                (json.dumps(selected), torrent["save_path"], h),
+            )
+        state = "seeding_pending"
+        save_path = torrent["save_path"]
+    elif row:
+        state, manifest, save_path = row
+        selected = json.loads(manifest)
+        torrent = dict(hash=h, save_path=save_path)
+    else:
+        selected = plan_keep_seeding(torrent, qbit.files(h), journal, root, archive)
+        state = "seeding_pending"
+        save_path = torrent["save_path"]
+        with db:
+            db.execute(
+                "INSERT INTO retirements VALUES (?,?,?,?)",
+                (h, save_path, json.dumps(selected), state),
+            )
+
+    live = qbit.lookup(h)
+    if live is None:
+        raise ValueError("Keep-seeding torrent is missing from qBittorrent")
+    if live["state"] not in READY_STATES or live["progress"] != 1 or live["amount_left"] != 0:
+        raise ValueError("Torrent no longer ready for keep-seeding publish")
+
+    if state == "seeding_pending":
+        if plan_keep_seeding(live, qbit.files(h), journal, root, archive) != selected:
+            raise ValueError("Torrent file selection changed")
+        for name in selected:
+            job = journal.get(h, name)
+            meta = dict(job["metadata"])
+            src = Path(name)
+            target = _expected_relocated(root, archive, h, src)
+            original = _physical_original(root, archive, h, src, meta)
+            verify(original, meta["original"])
+            playable = _verified_playable(job, original)
+            verify(playable, meta["verified"])
+            if original != target:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                if target.exists():
+                    raise ValueError(f"Archive collision: {target}")
+                move_no_replace(original, target)
+            verify(target, meta["original"])
+            final = final_path(src)
+            meta["relocated"] = str(target)
+            meta["library"] = str(final)
+            at = utcnow()
+            with db:
+                db.execute(
+                    """UPDATE jobs SET status='quarantined', quarantined_at=?, metadata=?,
+                              source_size=?, source_sha256=?, fingerprinted_at=?, updated_at=?
+                              WHERE torrent_hash=? AND source=?""",
+                    (
+                        at.isoformat(),
+                        json.dumps(meta),
+                        *meta["original"],
+                        at.isoformat(),
+                        at.isoformat(),
+                        h,
+                        name,
+                    ),
+                )
+                journal._insert_event(h, name, "quarantined", str(target))
+        location = str(archive / h.lower())
+        if Path(live["save_path"]).resolve() != Path(location).resolve():
+            qbit.set_location(h, location, confirmed=True)
+        with db:
+            db.execute(
+                "UPDATE retirements SET state='seeding_relocated', save_path=? WHERE torrent_hash=?",
+                (location, h),
+            )
+        state = "seeding_relocated"
+        save_path = location
+
+    if state != "seeding_relocated":
+        raise ValueError(f"Unexpected keep-seeding state: {state}")
+
+    live = qbit.lookup(h)
+    if live is None or Path(live["save_path"]).resolve() != Path(save_path).resolve():
+        raise ValueError("Torrent save path does not match quarantine location")
+
+    for name in selected:
+        job = journal.get(h, name)
+        meta = dict(job["metadata"])
+        src = Path(name)
+        final = Path(meta.get("library") or final_path(src))
+        relocated = Path(meta["relocated"])
+        verify(relocated, meta["original"])
+        if job["action"] == "copy":
+            if final.exists():
+                verify(final, meta["verified"])
+            else:
+                _link_or_copy(relocated, final)
+                verify(final, meta["verified"])
+        else:
+            output = Path(job["output"])
+            if final.exists():
+                verify(final, meta["verified"])
+            else:
+                if not output.exists():
+                    raise ValueError(f"Validated output missing: {output}")
+                verify(output, meta["verified"])
+                if output != final:
+                    final.parent.mkdir(parents=True, exist_ok=True)
+                    move_no_replace(output, final)
+                verify(final, meta["verified"])
+        meta["promoted"] = True
+        meta["library"] = str(final)
+        at = utcnow()
+        with db:
+            db.execute(
+                """UPDATE jobs SET status='done', output=?, metadata=?, completed_at=?, updated_at=?
+                          WHERE torrent_hash=? AND source=?""",
+                (str(final), json.dumps(meta), at.isoformat(), at.isoformat(), h, name),
+            )
+            journal._insert_event(h, name, "promoted", str(final))
+
+    with db:
+        db.execute("UPDATE retirements SET state='completed' WHERE torrent_hash=?", (h,))
+        files = [journal.get(h, name) for name in selected]
+        journal._insert_event(h, "", "done", completion_summary(files, kept_seeding=True))

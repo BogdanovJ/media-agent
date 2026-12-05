@@ -76,3 +76,13 @@ def test_summary_distinguishes_adoption_from_new_work():
     summary = completion_summary(files)
     assert "/downloads" not in summary and "show.s03e03.mp4" in summary
     assert "3 existing outputs reused" in summary and "3 originals archived for 7 days" in summary
+
+
+def test_summary_keep_seeding_uses_quarantine_wording():
+    from app.publisher import completion_summary
+    files = [dict(source=f"/downloads/Show/E0{n}.mkv", action="remux", status="done",
+                  metadata={"relocated": f"/downloads/deleted/{'a'*40}/Show/E0{n}.mkv"})
+             for n in range(1, 3)]
+    summary = completion_summary(files, kept_seeding=True)
+    assert "Kept seeding" in summary and "2 originals under quarantine" in summary
+    assert "archived for 7 days" not in summary
