@@ -35,6 +35,9 @@ class Qbit:
 
     def login(self):
         self.session.cookies.clear()
+        # Match Host for CSRF checks when the WebUI has protection enabled.
+        self.session.headers["Referer"] = self.url + "/"
+        self.session.headers["Origin"] = self.url
         response = self.session.post(
             self.url + "/api/v2/auth/login",
             data=self.credentials, allow_redirects=False,
@@ -48,18 +51,43 @@ class Qbit:
         ):
             raise RuntimeError(f"qBittorrent login failed: HTTP {response.status_code}")
 
-    def request(self, method, url, **kwargs):
+    def request(self, method, url, *, retry_auth=None, **kwargs):
+        """Call the WebAPI.
+
+        403 usually means the session cookie expired. GET calls always re-auth
+        and retry once. Destructive POSTs (torrent delete) must not retry: the
+        first attempt may have succeeded. Idempotent POSTs such as setLocation
+        pass retry_auth=True so a stale session mid-relocate can recover.
+        """
+        if retry_auth is None:
+            retry_auth = method == "GET"
         for attempt in range(2):
             response = self.session.request(method, url, allow_redirects=False, **kwargs)
             if response.status_code == 403 and attempt == 0:
                 self.login()
-                if method != "GET":
-                    response.raise_for_status()  # Reconcile before any new removal attempt.
+                if not retry_auth:
+                    # Reconcile before any new removal attempt.
+                    self._raise_for_status(response)
                 continue
-            response.raise_for_status()
-            if response.status_code != 200:
-                raise RuntimeError("Unexpected qBittorrent response")
+            self._raise_for_status(response)
+            if response.status_code not in (200, 204):
+                raise RuntimeError(
+                    f"Unexpected qBittorrent response: HTTP {response.status_code}"
+                    + (f" ({response.text.strip()[:200]})" if response.text.strip() else "")
+                )
             return response
+
+    @staticmethod
+    def _raise_for_status(response):
+        try:
+            response.raise_for_status()
+        except requests.HTTPError as exc:
+            detail = (response.text or "").strip()
+            if detail:
+                raise requests.HTTPError(
+                    f"{exc} [{detail[:300]}]", response=response,
+                ) from None
+            raise
 
     def check_shared_paths(self, torrent_hash, paths):
         # A different torrent, including one still downloading, may share media.
@@ -142,12 +170,13 @@ class Qbit:
         self._check_hash(torrent_hash)
         if not confirmed:
             raise PermissionError("Torrent removal requires explicit confirmation")
-        response = self.request("POST",
+        response = self.request(
+            "POST",
             self.url + "/api/v2/torrents/delete",
             data={"hashes": torrent_hash, "deleteFiles": "false"},
             timeout=30,
+            retry_auth=False,
         )
-        response.raise_for_status()
         if response.text.strip() not in ("", "Ok."):
             raise RuntimeError("qBittorrent rejected torrent record removal")
 
@@ -156,23 +185,31 @@ class Qbit:
 
         Confirmation is required at the call site. After the API accepts the
         request, an exact-hash lookup must report the new save_path.
+
+        Relocating many originals can outlive the WebUI session cookie. Refresh
+        auth first and allow one 403 retry: setLocation is idempotent.
         """
         self._check_hash(torrent_hash)
         if not confirmed:
             raise PermissionError("Torrent relocation requires explicit confirmation")
-        location = str(location)
+        location = str(Path(location))
+        if not Path(location).is_absolute():
+            raise ValueError("Torrent location must be absolute")
+        self.login()
         response = self.request(
             "POST",
             self.url + "/api/v2/torrents/setLocation",
             data={"hashes": torrent_hash, "location": location},
             timeout=30,
+            retry_auth=True,
         )
-        response.raise_for_status()
         if response.text.strip() not in ("", "Ok."):
             raise RuntimeError("qBittorrent rejected torrent relocation")
         live = self.lookup(torrent_hash)
         if live is None:
-            raise RuntimeError("Torrent missing after relocation")
+            raise RuntimeError("Torrent missing after setLocation")
         if Path(live["save_path"]).resolve() != Path(location).resolve():
-            raise RuntimeError("Torrent save path was not updated")
+            raise RuntimeError(
+                f"Torrent save_path not updated: {live['save_path']} != {location}"
+            )
         return live

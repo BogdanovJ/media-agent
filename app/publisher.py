@@ -17,8 +17,14 @@ RETIREMENT_STATES = frozenset({"retirement_pending", "torrent_retired"})
 
 
 def verify(path, identity):
-    if list(fingerprint(path)) != identity:
-        raise ValueError(f"File differs from validated contents: {path}")
+    actual = list(fingerprint(path))
+    expected = list(identity)
+    if actual != expected:
+        raise ValueError(
+            f"File differs from validated contents: {path} "
+            f"(expected size={expected[0]} sha256={expected[1][:12]}…, "
+            f"actual size={actual[0]} sha256={actual[1][:12]}…)"
+        )
 
 
 def paths(job, h, root, quarantine):
@@ -71,13 +77,15 @@ def plan_retirement(torrent, entries, journal, root, archive):
 
 
 def _physical_original(root, archive, h, library_path, meta=None):
-    lib = Path(library_path)
-    if lib.is_file():
-        return lib
+    # Prefer the quarantined original once relocated. After a failed
+    # setLocation, qBit may recreate incomplete files at the old library path.
     if meta and meta.get("relocated"):
         relocated = Path(meta["relocated"])
         if relocated.is_file():
             return relocated
+    lib = Path(library_path)
+    if lib.is_file():
+        return lib
     expected = _expected_relocated(root, archive, h, lib)
     if expected.is_file():
         return expected
@@ -315,8 +323,14 @@ def publish_keep_seeding(qbit, torrent, journal, download_root, quarantine_root,
         raise ValueError("Torrent no longer ready for keep-seeding publish")
 
     if state == "seeding_pending":
-        if plan_keep_seeding(live, qbit.files(h), journal, root, archive) != selected:
-            raise ValueError("Torrent file selection changed")
+        already_quarantined = all(
+            (journal.get(h, name) or {}).get("status") == "quarantined"
+            and (journal.get(h, name).get("metadata") or {}).get("relocated")
+            for name in selected
+        )
+        if not already_quarantined:
+            if plan_keep_seeding(live, qbit.files(h), journal, root, archive) != selected:
+                raise ValueError("Torrent file selection changed")
         for name in selected:
             job = journal.get(h, name)
             meta = dict(job["metadata"])
@@ -324,13 +338,18 @@ def publish_keep_seeding(qbit, torrent, journal, download_root, quarantine_root,
             target = _expected_relocated(root, archive, h, src)
             original = _physical_original(root, archive, h, src, meta)
             verify(original, meta["original"])
-            playable = _verified_playable(job, original)
-            verify(playable, meta["verified"])
+            # Skip playable re-check when resuming after a failed setLocation:
+            # work outputs can vanish on NFS while quarantined originals remain.
+            # Promote phase verifies (or adopts library) before completion.
+            if job["status"] != "quarantined":
+                playable = _verified_playable(job, original)
+                verify(playable, meta["verified"])
             if original != target:
                 target.parent.mkdir(parents=True, exist_ok=True)
-                if target.exists():
+                if target.exists() and original.resolve() != target.resolve():
                     raise ValueError(f"Archive collision: {target}")
-                move_no_replace(original, target)
+                if original.resolve() != target.resolve():
+                    move_no_replace(original, target)
             verify(target, meta["original"])
             final = final_path(src)
             meta["relocated"] = str(target)
@@ -353,6 +372,8 @@ def publish_keep_seeding(qbit, torrent, journal, download_root, quarantine_root,
                 )
                 journal._insert_event(h, name, "quarantined", str(target))
         location = str(archive / h.lower())
+        # Point qBit at quarantine immediately after moves so it does not
+        # re-download into the old library path while the session was stale.
         if Path(live["save_path"]).resolve() != Path(location).resolve():
             qbit.set_location(h, location, confirmed=True)
         with db:
@@ -367,8 +388,13 @@ def publish_keep_seeding(qbit, torrent, journal, download_root, quarantine_root,
         raise ValueError(f"Unexpected keep-seeding state: {state}")
 
     live = qbit.lookup(h)
-    if live is None or Path(live["save_path"]).resolve() != Path(save_path).resolve():
-        raise ValueError("Torrent save path does not match quarantine location")
+    if live is None:
+        raise ValueError("Keep-seeding torrent is missing from qBittorrent")
+    if Path(live["save_path"]).resolve() != Path(save_path).resolve():
+        qbit.set_location(h, save_path, confirmed=True)
+        live = qbit.lookup(h)
+        if live is None or Path(live["save_path"]).resolve() != Path(save_path).resolve():
+            raise ValueError("Torrent save path does not match quarantine location")
 
     for name in selected:
         job = journal.get(h, name)
