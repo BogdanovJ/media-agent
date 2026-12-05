@@ -5,10 +5,15 @@ explicit confirmation at the call site and never requests file deletion.
 """
 
 from pathlib import Path
+import logging
 import re
+import time
 
 
 import requests
+
+
+log = logging.getLogger("media-agent.qbit")
 
 # Only states representing completed, stable payloads. A torrent can be
 # reported under the API's 'completed' filter while checking or moving files.
@@ -180,11 +185,44 @@ class Qbit:
         if response.text.strip() not in ("", "Ok."):
             raise RuntimeError("qBittorrent rejected torrent record removal")
 
-    def set_location(self, torrent_hash, location, *, confirmed=False):
+    def stop(self, torrent_hash, *, confirmed=False):
+        """Stop (pause) a torrent. qBittorrent 5.x renamed pause → stop."""
+        self._check_hash(torrent_hash)
+        if not confirmed:
+            raise PermissionError("Torrent stop requires explicit confirmation")
+        response = self.request(
+            "POST",
+            self.url + "/api/v2/torrents/stop",
+            data={"hashes": torrent_hash},
+            timeout=30,
+            retry_auth=True,
+        )
+        if response.text.strip() not in ("", "Ok."):
+            raise RuntimeError("qBittorrent rejected torrent stop")
+
+    def start(self, torrent_hash, *, confirmed=False):
+        """Start (resume) a torrent. qBittorrent 5.x renamed resume → start."""
+        self._check_hash(torrent_hash)
+        if not confirmed:
+            raise PermissionError("Torrent start requires explicit confirmation")
+        response = self.request(
+            "POST",
+            self.url + "/api/v2/torrents/start",
+            data={"hashes": torrent_hash},
+            timeout=30,
+            retry_auth=True,
+        )
+        if response.text.strip() not in ("", "Ok."):
+            raise RuntimeError("qBittorrent rejected torrent start")
+
+    def set_location(
+        self, torrent_hash, location, *, confirmed=False, settle_seconds=90,
+    ):
         """Move a torrent's save path after external validation.
 
-        Confirmation is required at the call site. After the API accepts the
-        request, an exact-hash lookup must report the new save_path.
+        Confirmation is required at the call site. qBittorrent applies
+        setLocation asynchronously (storage move); poll until save_path matches
+        or settle_seconds elapses.
 
         Relocating many originals can outlive the WebUI session cookie. Refresh
         auth first and allow one 403 retry: setLocation is idempotent.
@@ -193,6 +231,7 @@ class Qbit:
         if not confirmed:
             raise PermissionError("Torrent relocation requires explicit confirmation")
         location = str(Path(location))
+        expected = Path(location).resolve()
         if not Path(location).is_absolute():
             raise ValueError("Torrent location must be absolute")
         self.login()
@@ -204,12 +243,32 @@ class Qbit:
             retry_auth=True,
         )
         if response.text.strip() not in ("", "Ok."):
-            raise RuntimeError("qBittorrent rejected torrent relocation")
-        live = self.lookup(torrent_hash)
-        if live is None:
-            raise RuntimeError("Torrent missing after setLocation")
-        if Path(live["save_path"]).resolve() != Path(location).resolve():
             raise RuntimeError(
-                f"Torrent save_path not updated: {live['save_path']} != {location}"
+                "qBittorrent rejected torrent relocation: "
+                + response.text.strip()[:200]
             )
-        return live
+        deadline = time.monotonic() + max(0, settle_seconds)
+        delay = 0.5
+        last = None
+        while True:
+            last = self.lookup(torrent_hash)
+            if last is None:
+                raise RuntimeError("Torrent missing after setLocation")
+            current = Path(last["save_path"]).resolve()
+            if current == expected:
+                return last
+            if time.monotonic() >= deadline:
+                break
+            log.info(
+                "setLocation waiting hash=%s state=%s save_path=%s want=%s",
+                torrent_hash,
+                last.get("state"),
+                last.get("save_path"),
+                location,
+            )
+            time.sleep(delay)
+            delay = min(delay * 1.5, 5.0)
+        raise RuntimeError(
+            f"Torrent save_path not updated: {last.get('save_path')} != {location} "
+            f"(state={last.get('state')} progress={last.get('progress')})"
+        )

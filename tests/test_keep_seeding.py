@@ -66,16 +66,26 @@ def stub_qbit(torrent, entries):
         assert h == H
         return dict(live) if live.get("present", True) else None
 
-    def set_location(h, location, *, confirmed=False):
+    def set_location(h, location, *, confirmed=False, settle_seconds=90):
         assert confirmed is True
         live["save_path"] = str(location)
         return dict(live)
+
+    def stop(h, *, confirmed=False):
+        assert confirmed is True
+        live["state"] = "stoppedUP"
+
+    def start(h, *, confirmed=False):
+        assert confirmed is True
+        live["state"] = "uploading"
 
     def remove_record_only(*args, **kwargs):
         raise AssertionError("keep-seeding must never remove the torrent record")
 
     qbit.lookup.side_effect = lookup
     qbit.set_location.side_effect = set_location
+    qbit.stop.side_effect = stop
+    qbit.start.side_effect = start
     qbit.remove_record_only.side_effect = remove_record_only
     qbit._live = live
     return qbit

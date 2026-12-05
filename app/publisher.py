@@ -37,6 +37,15 @@ def _size_matches(path, identity):
     return path.is_file() and path.stat().st_size == expected[0]
 
 
+def _set_location_stopped(qbit, torrent_hash, location):
+    """Stop → setLocation → start so qBit can retarget without racing downloads."""
+    qbit.stop(torrent_hash, confirmed=True)
+    try:
+        return qbit.set_location(torrent_hash, location, confirmed=True)
+    finally:
+        qbit.start(torrent_hash, confirmed=True)
+
+
 def paths(job, h, root, quarantine):
     src = checked(job["source"], root)
     final = checked(final_path(src), root)
@@ -357,7 +366,7 @@ def publish_keep_seeding(qbit, torrent, journal, download_root, quarantine_root,
                         f"Quarantined original missing or size mismatch: {relocated}"
                     )
             if Path(live["save_path"]).resolve() != Path(location).resolve():
-                qbit.set_location(h, location, confirmed=True)
+                _set_location_stopped(qbit, h, location)
                 log.info("keep-seeding setLocation ok hash=%s", h)
             with db:
                 db.execute(
@@ -413,7 +422,7 @@ def publish_keep_seeding(qbit, torrent, journal, download_root, quarantine_root,
             # Point qBit at quarantine immediately after moves so it does not
             # re-download into the old library path while the session was stale.
             if Path(live["save_path"]).resolve() != Path(location).resolve():
-                qbit.set_location(h, location, confirmed=True)
+                _set_location_stopped(qbit, h, location)
                 log.info("keep-seeding setLocation ok hash=%s", h)
             with db:
                 db.execute(
@@ -431,7 +440,7 @@ def publish_keep_seeding(qbit, torrent, journal, download_root, quarantine_root,
         raise ValueError("Keep-seeding torrent is missing from qBittorrent")
     if Path(live["save_path"]).resolve() != Path(save_path).resolve():
         log.info("keep-seeding retry setLocation hash=%s path=%s", h, save_path)
-        qbit.set_location(h, save_path, confirmed=True)
+        _set_location_stopped(qbit, h, save_path)
         live = qbit.lookup(h)
         if live is None or Path(live["save_path"]).resolve() != Path(save_path).resolve():
             raise ValueError("Torrent save path does not match quarantine location")
