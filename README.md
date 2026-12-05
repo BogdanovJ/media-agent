@@ -1,29 +1,41 @@
 # Media Agent
 
 The controller discovers completed, stable qBittorrent downloads. It probes selected videos,
-ignores AppleDouble files, and queues one assignment per source. New conversions stay under
-`.media-agent/<hash>/<source-key>/` on the downloads filesystem. Workers decode the entire
-MP4 and verify its container, video, stereo audio and duration. Compatible originals and
-journal-linked legacy outputs receive the same validation without reconversion.
+ignores AppleDouble files and `sample`/`samples` clutter, and queues one assignment per source.
+New conversions stay under `.media-agent/<hash>/<source-key>/` on the downloads filesystem.
+Workers decode the entire MP4 and verify its container, video, stereo audio and duration.
+Compatible originals and journal-linked legacy outputs receive the same validation without
+reconversion. Torrents with no eligible videos are skipped and left untouched.
 
-The controller persists the selected file list and validated fingerprints before requesting
-record-only retirement. An authenticated exact-hash lookup must confirm absence. The controller
-then archives each converted original under the configured quarantine directory, promotes the
-verified output using the original basename (preserving MP4 extension case), and marks the
-torrent complete. Each move refuses to overwrite and can be reconciled after a restart.
-Seven days after archival, cleanup verifies both the archived and published file identities.
+Publication follows one of two paths after every selected video is validated:
+
+- **Single-video retire.** The controller persists the selected file list and validated
+  fingerprints before requesting record-only retirement. An authenticated exact-hash lookup
+  must confirm absence. It then archives each converted original under the configured
+  quarantine directory, promotes the verified output using the original basename (preserving
+  MP4 extension case), and marks the torrent complete.
+- **Multi-video keep-seeding.** Packs with two or more videos keep seeding. Originals move under
+  `quarantine/<hash>/`, qBittorrent's save path is relocated there, and playable outputs are
+  promoted back under the download root. The torrent record is never removed. Growing packs
+  adopt already-published library files and publish only new episodes. If the user later deletes
+  the torrent with files, reconciliation removes the recorded library outputs once the quarantine
+  tree is gone; if quarantine remains, library files are kept for pack updates.
+
+Each move refuses to overwrite and can be reconciled after a restart. Seven days after archival,
+cleanup verifies both the archived and published file identities for retired torrents.
 Retention is checked first, so missing outputs do not trigger cleanup warnings before expiry.
-Expired entries that fail inspection move to protected `cleanup_review`: originals, fingerprints,
-retention deadlines and retirement history remain intact. A reason is recorded and logged once;
-existing cleanup failure notifications are not repeated. These entries cannot be automatically
-reprocessed or purged, even if an output later reappears. An operator must verify the output and
-archive identities and explicitly reconcile the entry before it can return to `quarantined`.
+A missing quarantine archive soft-completes without `cleanup_review`. Other expired entries that
+fail inspection move to protected `cleanup_review`: originals, fingerprints, retention deadlines
+and retirement history remain intact. A reason is recorded and logged once; existing cleanup
+failure notifications are not repeated. These entries cannot be automatically reprocessed or
+purged, even if an output later reappears. An operator must verify the output and archive
+identities and explicitly reconcile the entry before it can return to `quarantined`.
 Missing output alone never authorizes deleting an archived original.
 Conflicts, incomplete selections, shared files and API failures block finalization.
 
-Set `retire_all_completed: true` to retire all eligible torrents. Otherwise use
+Set `retire_all_completed: true` to publish all eligible torrents. Otherwise use
 `retirement_allow_hashes` for individual approvals. Re-added or revised packs must pass the
-same checks. A completed hash is never replayed automatically.
+same checks. A completed single-video retirement is never replayed automatically.
 
 With `worker_jobs: true`, the singleton controller owns the existing journal PVC and submits
 named Kubernetes Jobs. The namespace quota admits at most two Jobs. Each worker has a two-CPU

@@ -1,5 +1,4 @@
 # Conservative profile: large-file compatibility is NOT yet established.
-output_root: /mnt/downloads/media-agent-ready
 quarantine_root: /mnt/downloads/deleted
 download_root: /mnt/downloads
 state_db: /var/lib/media-agent/journal.sqlite3

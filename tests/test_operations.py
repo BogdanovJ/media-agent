@@ -211,7 +211,7 @@ def test_missing_promoted_output_waits_for_retention(journal, quarantined, caplo
     assert not journal.db.execute("SELECT 1 FROM events WHERE event='cleanup_failed'").fetchone()
 
 
-@pytest.mark.parametrize('failure', ['missing', 'changed', 'symlink', 'missing_archive'])
+@pytest.mark.parametrize('failure', ['missing', 'changed', 'symlink'])
 def test_expired_publication_requires_review_once(journal, quarantined, caplog, failure):
     from app.purge import Purge
     cfg, h, source, output, target = quarantined
@@ -222,11 +222,9 @@ def test_expired_publication_requires_review_once(journal, quarantined, caplog, 
         output.unlink()
     elif failure == 'changed':
         output.write_bytes(b'changed-output!')
-    elif failure == 'symlink':
+    else:
         output.unlink()
         output.symlink_to(target)
-    else:
-        target.unlink()
     assert cleanup_expired(cfg, journal) == 0
     assert cleanup_expired(cfg, journal) == 0
     after = journal.get(h, str(source))
@@ -241,7 +239,24 @@ def test_expired_publication_requires_review_once(journal, quarantined, caplog, 
         journal.put(h, str(source), 'queued')
     with pytest.raises(ValueError, match='not quarantined'):
         Purge(cfg['download_root'], cfg['quarantine_root'], journal).delete_expired(h, str(source), enabled=True)
-    assert target.exists() == (failure != 'missing_archive')
+    assert target.exists()
+
+
+def test_missing_archive_soft_completes(journal, quarantined, caplog):
+    cfg, h, source, output, target = quarantined
+    completed_retirement(journal, h, source, output)
+    expire(journal, source)
+    target.unlink()
+    assert cleanup_expired(cfg, journal) == 0
+    assert cleanup_expired(cfg, journal) == 0
+    after = journal.get(h, str(source))
+    assert after['status'] == 'purged'
+    assert after['reason'] == 'Quarantined file is missing'
+    assert journal.db.execute("SELECT COUNT(*) FROM events WHERE event='cleanup_soft_missing'").fetchone()[0] == 1
+    assert journal.db.execute("SELECT COUNT(*) FROM events WHERE event='cleanup_review'").fetchone()[0] == 0
+    assert journal.db.execute("SELECT COUNT(*) FROM notification_outbox WHERE event='cleanup_failed'").fetchone()[0] == 0
+    assert not target.exists()
+    assert output.exists()
 
 
 def test_existing_cleanup_failure_is_reconciled_without_renotifying(journal, quarantined, caplog):

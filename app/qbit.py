@@ -150,3 +150,29 @@ class Qbit:
         response.raise_for_status()
         if response.text.strip() not in ("", "Ok."):
             raise RuntimeError("qBittorrent rejected torrent record removal")
+
+    def set_location(self, torrent_hash, location, *, confirmed=False):
+        """Move a torrent's save path after external validation.
+
+        Confirmation is required at the call site. After the API accepts the
+        request, an exact-hash lookup must report the new save_path.
+        """
+        self._check_hash(torrent_hash)
+        if not confirmed:
+            raise PermissionError("Torrent relocation requires explicit confirmation")
+        location = str(location)
+        response = self.request(
+            "POST",
+            self.url + "/api/v2/torrents/setLocation",
+            data={"hashes": torrent_hash, "location": location},
+            timeout=30,
+        )
+        response.raise_for_status()
+        if response.text.strip() not in ("", "Ok."):
+            raise RuntimeError("qBittorrent rejected torrent relocation")
+        live = self.lookup(torrent_hash)
+        if live is None:
+            raise RuntimeError("Torrent missing after relocation")
+        if Path(live["save_path"]).resolve() != Path(location).resolve():
+            raise RuntimeError("Torrent save path was not updated")
+        return live
