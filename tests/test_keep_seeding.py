@@ -121,6 +121,75 @@ def test_multi_video_keep_seeding_publishes_without_retirement(journal, tmp_path
     ).fetchone()
 
 
+def test_resume_after_failed_setlocation_skips_rehash(journal, tmp_path, monkeypatch):
+    """After relocate + setLocation 403, resume must setLocation before SHA work."""
+    root = tmp_path / "downloads"
+    root.mkdir()
+    archive = root / "deleted"
+    entries, sources = validated_pair(
+        root, journal, ["Show/E01.mkv", "Show/E02.mkv"]
+    )
+    selected = [str(source) for source in sources]
+    location = archive / H
+    fingerprint_calls = []
+    real_fingerprint = fingerprint
+
+    def tracking_fingerprint(path, *args, **kwargs):
+        fingerprint_calls.append(str(path))
+        return real_fingerprint(path, *args, **kwargs)
+
+    monkeypatch.setattr("app.publisher.fingerprint", tracking_fingerprint)
+
+    for source in sources:
+        target = location / source.relative_to(root)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(source), str(target))
+        playable = source.with_suffix(".mp4")
+        job = journal.get(H, str(source))
+        meta = dict(job["metadata"])
+        meta["relocated"] = str(target)
+        meta["library"] = str(playable)
+        with journal.db:
+            journal.db.execute(
+                "UPDATE jobs SET status='quarantined', metadata=? WHERE torrent_hash=? AND source=?",
+                (json.dumps(meta), H, str(source)),
+            )
+    with journal.db:
+        journal.db.execute(
+            "INSERT INTO retirements VALUES (?,?,?,?)",
+            (H, str(root), json.dumps(selected), "seeding_pending"),
+        )
+
+    torrent = ready_torrent(root)
+    qbit = stub_qbit(torrent, entries)
+    # qBit still pointed at the old library root (setLocation never landed).
+    assert qbit._live["save_path"] == str(root)
+
+    fingerprints_at_set_location = []
+    original_set_location = qbit.set_location.side_effect
+
+    def set_location_and_count(h, location_arg, *, confirmed=False):
+        fingerprints_at_set_location.append(len(fingerprint_calls))
+        return original_set_location(h, location_arg, confirmed=confirmed)
+
+    qbit.set_location.side_effect = set_location_and_count
+    publish_keep_seeding(
+        qbit, dict(hash=H, save_path=str(root)), journal, root, archive,
+        finalize_enabled=True, allow_torrent_retirement=True,
+    )
+    # Resume path size-checks only; SHA runs during promote, not before setLocation.
+    assert fingerprints_at_set_location == [0]
+    assert Path(qbit.set_location.call_args.args[1]) == location
+    assert qbit._live["save_path"] == str(location)
+    assert journal.db.execute(
+        "SELECT state FROM retirements WHERE torrent_hash=?", (H,)
+    ).fetchone()[0] == "completed"
+    for source in sources:
+        assert journal.status(H, str(source)) == "done"
+        assert (root / source.relative_to(root).with_suffix(".mp4")).is_file()
+    assert fingerprint_calls  # promote still verifies
+
+
 def test_recovery_after_crash_during_promote(journal, tmp_path):
     root = tmp_path / "downloads"
     root.mkdir()
