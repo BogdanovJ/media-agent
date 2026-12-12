@@ -37,13 +37,163 @@ def _size_matches(path, identity):
     return path.is_file() and path.stat().st_size == expected[0]
 
 
-def _set_location_stopped(qbit, torrent_hash, location):
+def _set_location_stopped(qbit, torrent_hash, location, *, recheck=False):
     """Stop → setLocation → start so qBit can retarget without racing downloads."""
     qbit.stop(torrent_hash, confirmed=True)
     try:
-        return qbit.set_location(torrent_hash, location, confirmed=True)
+        live = qbit.set_location(torrent_hash, location, confirmed=True)
+        if recheck or (live or {}).get("state") == "missingFiles":
+            qbit.recheck(torrent_hash, confirmed=True)
+        return live
     finally:
         qbit.start(torrent_hash, confirmed=True)
+
+
+def _originals_already_at(root, archive, torrent_hash, selected):
+    return all(
+        _expected_relocated(root, archive, torrent_hash, Path(name)).is_file()
+        for name in selected
+    )
+
+
+def _record_relocated_originals(journal, db, h, selected, root, archive):
+    """Record originals at the quarantine paths qBittorrent moved them to."""
+    log.info("keep-seeding record hash=%s files=%d", h, len(selected))
+    for index, name in enumerate(selected, start=1):
+        job = journal.get(h, name)
+        meta = dict(job["metadata"])
+        src = Path(name)
+        target = _expected_relocated(root, archive, h, src)
+        log.info(
+            "keep-seeding record %d/%d hash=%s file=%s",
+            index, len(selected), h, src.name,
+        )
+        if not target.is_file():
+            raise ValueError(f"Quarantined original missing after relocation: {target}")
+        original = target
+        verify(original, meta["original"])
+        playable = _verified_playable(job, original)
+        verify(playable, meta["verified"])
+        final = library_final(src, root, archive)
+        meta["relocated"] = str(target)
+        meta["library"] = str(final)
+        at = utcnow()
+        with db:
+            db.execute(
+                """UPDATE jobs SET status='quarantined', quarantined_at=?, metadata=?,
+                          source_size=?, source_sha256=?, fingerprinted_at=?, updated_at=?
+                          WHERE torrent_hash=? AND source=?""",
+                (
+                    at.isoformat(),
+                    json.dumps(meta),
+                    *meta["original"],
+                    at.isoformat(),
+                    at.isoformat(),
+                    h,
+                    name,
+                ),
+            )
+            journal._insert_event(h, name, "quarantined", str(target))
+
+
+def _quarantine_holds_payload(location, entries):
+    location = Path(location)
+    if not location.is_dir():
+        return False
+    for entry in entries:
+        name = Path(entry["name"])
+        if name.is_absolute() or ".." in name.parts:
+            continue
+        if (location / name).is_file():
+            return True
+    return False
+
+
+def _restore_leftover_files(qbit, torrent, root, location):
+    """Move torrent files the previous agent left at the old path into quarantine."""
+    base = Path(torrent["save_path"])
+    root = Path(root).resolve()
+    location = Path(location)
+    for entry in qbit.files(torrent["hash"]):
+        name = Path(entry["name"])
+        if name.is_absolute() or ".." in name.parts:
+            continue
+        destination = location / name
+        if destination.exists():
+            continue
+        for candidate in (base / name, root / name):
+            try:
+                resolved = candidate.resolve()
+            except OSError:
+                continue
+            if not candidate.is_file() or resolved == destination.resolve():
+                continue
+            if location in resolved.parents or resolved == location:
+                continue
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            move_no_replace(candidate, destination)
+            break
+
+
+def _needs_missing_file_repair(qbit, torrent, root):
+    state = torrent.get("state")
+    if state == "missingFiles":
+        return True
+    if state not in ("stalledUP", "stalledDL", "stoppedUP", "pausedUP", "error"):
+        return False
+    base = Path(torrent.get("save_path") or "")
+    for entry in qbit.files(torrent["hash"]):
+        if entry.get("priority") == 0:
+            continue
+        name = Path(entry["name"])
+        if name.is_absolute() or ".." in name.parts:
+            continue
+        if not (base / name).exists():
+            return True
+    return False
+
+
+def repair_missing_payloads(qbit, download_root, quarantine_root):
+    """Reattach torrents whose payload is already under quarantine/<hash>."""
+    root = Path(download_root).resolve()
+    archive = Path(quarantine_root).resolve()
+    repaired = 0
+    busy = frozenset({"moving", "checkingUP", "checkingDL", "checkingResumeData", "allocating"})
+    for torrent in qbit.torrents():
+        if not isinstance(torrent, dict):
+            continue
+        torrent_hash = torrent.get("hash")
+        try:
+            QbitHash = torrent_hash
+            if not isinstance(QbitHash, str):
+                continue
+            location = archive / QbitHash.lower()
+            if torrent.get("state") in busy:
+                continue
+            if not _needs_missing_file_repair(qbit, torrent, root):
+                continue
+            entries = qbit.files(torrent_hash)
+            if not _quarantine_holds_payload(location, entries):
+                continue
+            log.info(
+                "keep-seeding repair missing files hash=%s state=%s",
+                torrent_hash, torrent.get("state"),
+            )
+            qbit.stop(torrent_hash, confirmed=True)
+            try:
+                _restore_leftover_files(qbit, torrent, root, location)
+                if not _quarantine_holds_payload(location, entries):
+                    continue
+                live = qbit.lookup(torrent_hash) or torrent
+                if Path(live.get("save_path") or "").resolve() != location.resolve():
+                    qbit.set_location(torrent_hash, str(location), confirmed=True)
+                qbit.recheck(torrent_hash, confirmed=True)
+                repaired += 1
+            finally:
+                qbit.start(torrent_hash, confirmed=True)
+        except Exception:
+            log.exception("Missing-file repair failed: %s", torrent_hash)
+    return repaired
 
 
 def paths(job, h, root, quarantine):
@@ -366,7 +516,8 @@ def publish_keep_seeding(qbit, torrent, journal, download_root, quarantine_root,
                         f"Quarantined original missing or size mismatch: {relocated}"
                     )
             if Path(live["save_path"]).resolve() != Path(location).resolve():
-                _set_location_stopped(qbit, h, location)
+                old_path_empty = all(not Path(name).exists() for name in selected)
+                _set_location_stopped(qbit, h, location, recheck=old_path_empty)
                 log.info("keep-seeding setLocation ok hash=%s", h)
             with db:
                 db.execute(
@@ -378,52 +529,23 @@ def publish_keep_seeding(qbit, torrent, journal, download_root, quarantine_root,
         else:
             if plan_keep_seeding(live, qbit.files(h), journal, root, archive) != selected:
                 raise ValueError("Torrent file selection changed")
+            # Let qBittorrent move the whole payload, including companions.
+            # Moving selected videos first leaves the torrent looking at paths
+            # whose files have already disappeared.
             log.info("keep-seeding relocate hash=%s files=%d", h, len(selected))
-            for index, name in enumerate(selected, start=1):
+            for name in selected:
                 job = journal.get(h, name)
                 meta = dict(job["metadata"])
                 src = Path(name)
-                target = _expected_relocated(root, archive, h, src)
                 original = _physical_original(root, archive, h, src, meta)
-                log.info(
-                    "keep-seeding relocate %d/%d hash=%s file=%s",
-                    index, len(selected), h, src.name,
-                )
                 verify(original, meta["original"])
                 playable = _verified_playable(job, original)
                 verify(playable, meta["verified"])
-                if original != target:
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    if target.exists() and original.resolve() != target.resolve():
-                        raise ValueError(f"Archive collision: {target}")
-                    if original.resolve() != target.resolve():
-                        move_no_replace(original, target)
-                verify(target, meta["original"])
-                final = final_path(src)
-                meta["relocated"] = str(target)
-                meta["library"] = str(final)
-                at = utcnow()
-                with db:
-                    db.execute(
-                        """UPDATE jobs SET status='quarantined', quarantined_at=?, metadata=?,
-                                  source_size=?, source_sha256=?, fingerprinted_at=?, updated_at=?
-                                  WHERE torrent_hash=? AND source=?""",
-                        (
-                            at.isoformat(),
-                            json.dumps(meta),
-                            *meta["original"],
-                            at.isoformat(),
-                            at.isoformat(),
-                            h,
-                            name,
-                        ),
-                    )
-                    journal._insert_event(h, name, "quarantined", str(target))
-            # Point qBit at quarantine immediately after moves so it does not
-            # re-download into the old library path while the session was stale.
+            already_there = _originals_already_at(root, archive, h, selected)
             if Path(live["save_path"]).resolve() != Path(location).resolve():
-                _set_location_stopped(qbit, h, location)
+                _set_location_stopped(qbit, h, location, recheck=already_there)
                 log.info("keep-seeding setLocation ok hash=%s", h)
+            _record_relocated_originals(journal, db, h, selected, root, archive)
             with db:
                 db.execute(
                     "UPDATE retirements SET state='seeding_relocated', save_path=? WHERE torrent_hash=?",

@@ -17,7 +17,7 @@ from .notifier import NotificationDispatcher, TelegramNotifier, TelegramSettings
 from .metrics import MetricsState, start_metrics
 from .cleanup import cleanup_expired, reconcile_deleted_torrents
 from .qbit import Qbit
-from .publisher import SEEDING_STATES, finalize_torrent, publish_keep_seeding
+from .publisher import SEEDING_STATES, finalize_torrent, publish_keep_seeding, repair_missing_payloads
 
 
 logging.basicConfig(
@@ -231,6 +231,11 @@ def main():
                     os.environ["QBIT_USERNAME"],
                     os.environ["QBIT_PASSWORD"],
                 )
+                if cfg.get("process_enabled") and cfg.get("finalize_enabled"):
+                    try:
+                        repair_missing_payloads(q, cfg["download_root"], cfg["quarantine_root"])
+                    except Exception:
+                        log.exception("Missing-file repair failed")
                 recover(q, cfg, journal)
                 for torrent in q.completed():
                     try:

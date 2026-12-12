@@ -14,12 +14,13 @@ Publication follows one of two paths after every selected video is validated:
   must confirm absence. It then archives each converted original under the configured
   quarantine directory, promotes the verified output using the original basename (preserving
   MP4 extension case), and marks the torrent complete.
-- **Multi-video keep-seeding.** Packs with two or more videos keep seeding. Originals move under
-  `quarantine/<hash>/`, qBittorrent's save path is relocated there, and playable outputs are
-  promoted back under the download root. The torrent record is never removed. Growing packs
-  adopt already-published library files and publish only new episodes. If the user later deletes
-  the torrent with files, reconciliation removes the recorded library outputs once the quarantine
-  tree is gone; if quarantine remains, library files are kept for pack updates.
+- **Multi-video keep-seeding.** Packs with two or more videos keep seeding. qBittorrent relocates
+  the whole payload under `quarantine/<hash>/`, including companion files, and playable outputs
+  are promoted back under the download root. The torrent record is never removed. A torrent in
+  `missingFiles` is pointed back at that quarantine folder and rechecked when the payload is
+  already there. Growing packs adopt already-published library files and publish only new episodes.
+  If the user later deletes the torrent with files, reconciliation removes the recorded library
+  outputs once the quarantine tree is gone; if quarantine remains, library files are kept for pack updates.
 
 Each move refuses to overwrite and can be reconciled after a restart. Seven days after archival,
 cleanup verifies both the archived and published file identities for retired torrents.
