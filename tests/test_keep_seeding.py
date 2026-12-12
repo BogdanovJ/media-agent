@@ -68,6 +68,14 @@ def stub_qbit(torrent, entries):
 
     def set_location(h, location, *, confirmed=False, settle_seconds=90):
         assert confirmed is True
+        current = Path(live["save_path"])
+        destination = Path(location)
+        for entry in qbit.files(h):
+            source = current / entry["name"]
+            target = destination / entry["name"]
+            if source.is_file():
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(source), str(target))
         live["save_path"] = str(location)
         return dict(live)
 
@@ -178,9 +186,9 @@ def test_resume_after_failed_setlocation_skips_rehash(journal, tmp_path, monkeyp
     fingerprints_at_set_location = []
     original_set_location = qbit.set_location.side_effect
 
-    def set_location_and_count(h, location_arg, *, confirmed=False):
+    def set_location_and_count(h, location_arg, *, confirmed=False, settle_seconds=90):
         fingerprints_at_set_location.append(len(fingerprint_calls))
-        return original_set_location(h, location_arg, confirmed=confirmed)
+        return original_set_location(h, location_arg, confirmed=confirmed, settle_seconds=settle_seconds)
 
     qbit.set_location.side_effect = set_location_and_count
     publish_keep_seeding(
@@ -420,6 +428,126 @@ def test_single_video_still_uses_finalize(journal, tmp_path, monkeypatch):
     app_main.process_torrent(qbit, ready_torrent(root), cfg, journal)
     finalize.assert_called_once()
     keep.assert_not_called()
+
+
+def test_keep_seeding_lets_qbittorrent_move_companions(journal, tmp_path):
+    root = tmp_path / "downloads"
+    root.mkdir()
+    archive = root / "deleted"
+    entries, sources = validated_pair(
+        root, journal, ["Show/E01.mkv", "Show/E02.mkv"]
+    )
+    companion = root / "Show" / "cover.nfo"
+    companion.write_bytes(b"companion")
+    entries.append({"name": "Show/cover.nfo", "priority": 1})
+    torrent = ready_torrent(root)
+    qbit = stub_qbit(torrent, entries)
+    seen_before_move = []
+    original_set_location = qbit.set_location.side_effect
+
+    def set_location_keeps_files_until_called(h, location, *, confirmed=False, settle_seconds=90):
+        seen_before_move.append(all(source.is_file() for source in sources) and companion.is_file())
+        return original_set_location(h, location, confirmed=confirmed, settle_seconds=settle_seconds)
+
+    qbit.set_location.side_effect = set_location_keeps_files_until_called
+    publish_keep_seeding(
+        qbit, torrent, journal, root, archive,
+        finalize_enabled=True, allow_torrent_retirement=True,
+    )
+    assert seen_before_move == [True]
+    assert (archive / H / "Show" / "cover.nfo").read_bytes() == b"companion"
+    assert not companion.exists()
+    for source in sources:
+        assert (archive / H / source.relative_to(root)).is_file()
+        assert not source.exists()
+
+
+def test_resume_rechecks_when_originals_already_quarantined(journal, tmp_path):
+    root = tmp_path / "downloads"
+    root.mkdir()
+    archive = root / "deleted"
+    entries, sources = validated_pair(
+        root, journal, ["Show/E01.mkv", "Show/E02.mkv"]
+    )
+    selected = [str(source) for source in sources]
+    location = archive / H
+    for source in sources:
+        target = location / source.relative_to(root)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(source), str(target))
+        playable = source.with_suffix(".mp4")
+        job = journal.get(H, str(source))
+        meta = dict(job["metadata"])
+        meta["relocated"] = str(target)
+        meta["library"] = str(playable)
+        with journal.db:
+            journal.db.execute(
+                "UPDATE jobs SET status='quarantined', metadata=? WHERE torrent_hash=? AND source=?",
+                (json.dumps(meta), H, str(source)),
+            )
+    with journal.db:
+        journal.db.execute(
+            "INSERT INTO retirements VALUES (?,?,?,?)",
+            (H, str(root), json.dumps(selected), "seeding_pending"),
+        )
+    torrent = ready_torrent(root)
+    qbit = stub_qbit(torrent, entries)
+    publish_keep_seeding(
+        qbit, dict(hash=H, save_path=str(root)), journal, root, archive,
+        finalize_enabled=True, allow_torrent_retirement=True,
+    )
+    qbit.recheck.assert_called()
+    assert qbit._live["save_path"] == str(location)
+    assert journal.db.execute(
+        "SELECT state FROM retirements WHERE torrent_hash=?", (H,)
+    ).fetchone()[0] == "completed"
+
+
+def test_repair_missing_files_points_torrent_at_quarantine(journal, tmp_path):
+    from app.publisher import repair_missing_payloads
+
+    root = tmp_path / "downloads"
+    root.mkdir()
+    archive = root / "deleted"
+    location = archive / H
+    entries = []
+    for name in ("Show/E01.mkv", "Show/E02.mkv"):
+        target = location / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(b"original")
+        entries.append({"name": name, "priority": 1})
+    companion = root / "Show" / "cover.nfo"
+    companion.parent.mkdir(parents=True, exist_ok=True)
+    companion.write_bytes(b"companion")
+    entries.append({"name": "Show/cover.nfo", "priority": 1})
+    torrent = ready_torrent(root)
+    torrent["state"] = "missingFiles"
+    qbit = stub_qbit(torrent, entries)
+    qbit.torrents.return_value = [dict(qbit._live)]
+    repaired = repair_missing_payloads(qbit, root, archive)
+    assert repaired == 1
+    qbit.set_location.assert_called()
+    assert Path(qbit.set_location.call_args.args[1]) == location
+    qbit.recheck.assert_called()
+    qbit.start.assert_called()
+    assert (location / "Show" / "cover.nfo").read_bytes() == b"companion"
+    assert not companion.exists()
+    assert qbit._live["save_path"] == str(location)
+
+
+def test_repair_skips_missing_files_without_quarantine(tmp_path):
+    from app.publisher import repair_missing_payloads
+
+    root = tmp_path / "downloads"
+    root.mkdir()
+    archive = root / "deleted"
+    torrent = ready_torrent(root)
+    torrent["state"] = "missingFiles"
+    qbit = stub_qbit(torrent, [{"name": "Show/E01.mkv", "priority": 1}])
+    qbit.torrents.return_value = [dict(torrent)]
+    assert repair_missing_payloads(qbit, root, archive) == 0
+    qbit.set_location.assert_not_called()
+    qbit.recheck.assert_not_called()
 
 
 def test_music_album_is_skipped_in_process_torrent(journal, tmp_path, caplog):

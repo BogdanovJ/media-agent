@@ -248,21 +248,30 @@ class Qbit:
                 + response.text.strip()[:200]
             )
         deadline = time.monotonic() + max(0, settle_seconds)
+        # Large packs can stay in checking after the storage move. Keep waiting
+        # past the save_path deadline while qBittorrent is still moving or checking.
+        check_deadline = time.monotonic() + max(settle_seconds, 600)
         delay = 0.5
         last = None
+        settling = frozenset({"moving", "checkingUP", "checkingDL", "checkingResumeData", "allocating"})
         while True:
             last = self.lookup(torrent_hash)
             if last is None:
                 raise RuntimeError("Torrent missing after setLocation")
             current = Path(last["save_path"]).resolve()
-            if current == expected:
+            state = last.get("state")
+            if current == expected and state not in settling:
                 return last
-            if time.monotonic() >= deadline:
+            if current == expected and state in settling and time.monotonic() >= check_deadline:
+                if state == "moving":
+                    break
+                return last
+            if current != expected and time.monotonic() >= deadline:
                 break
             log.info(
                 "setLocation waiting hash=%s state=%s save_path=%s want=%s",
                 torrent_hash,
-                last.get("state"),
+                state,
                 last.get("save_path"),
                 location,
             )
@@ -272,3 +281,30 @@ class Qbit:
             f"Torrent save_path not updated: {last.get('save_path')} != {location} "
             f"(state={last.get('state')} progress={last.get('progress')})"
         )
+
+    def recheck(self, torrent_hash, *, confirmed=False):
+        """Ask qBittorrent to recheck a torrent after its files are in place."""
+        self._check_hash(torrent_hash)
+        if not confirmed:
+            raise PermissionError("Torrent recheck requires explicit confirmation")
+        response = self.request(
+            "POST",
+            self.url + "/api/v2/torrents/recheck",
+            data={"hashes": torrent_hash},
+            timeout=30,
+            retry_auth=True,
+        )
+        if response.text.strip() not in ("", "Ok."):
+            raise RuntimeError("qBittorrent rejected torrent recheck")
+
+    def torrents(self):
+        """Return the full torrent inventory."""
+        response = self.request(
+            "GET",
+            self.url + "/api/v2/torrents/info",
+            timeout=30,
+        )
+        rows = response.json()
+        if not isinstance(rows, list):
+            raise RuntimeError("Unexpected qBittorrent torrent-list response")
+        return rows

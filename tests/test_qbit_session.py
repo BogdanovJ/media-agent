@@ -57,6 +57,20 @@ def test_set_location_retries_stale_session(client, tmp_path):
     assert s.post.call_count >= 2
 
 
+def test_set_location_waits_until_move_finishes(client, tmp_path):
+    q, s = client
+    location = str(tmp_path.resolve())
+    torrent_hash = "a" * 40
+    s.request.side_effect = [
+        response(200),
+        response(200, [{"hash": torrent_hash, "save_path": location, "state": "moving"}]),
+        response(200, [{"hash": torrent_hash, "save_path": location, "state": "stoppedUP"}]),
+    ]
+    live = q.set_location(torrent_hash, location, confirmed=True, settle_seconds=5)
+    assert live["state"] == "stoppedUP"
+    assert s.request.call_count == 3
+
+
 def test_set_location_waits_for_async_save_path(client, tmp_path):
     q, s = client
     location = str(tmp_path.resolve())
