@@ -286,7 +286,7 @@ class Journal:
 
         previous = self.db.execute(
             """
-            SELECT status, attempts, reason
+            SELECT status, attempts, reason, started_at
             FROM jobs
             WHERE torrent_hash = ?
               AND source = ?
@@ -304,6 +304,12 @@ class Journal:
 
         if status == "running" and (previous is None or previous[0] != "running"):
             attempts += 1
+
+        # Worker Jobs stay in queued; stamp started_at once so Telegram can
+        # report wall time even when duration_seconds is absent.
+        started_at = None
+        if status in ("running", "queued") and (previous is None or previous[3] is None):
+            started_at = timestamp
 
         metadata_json = (
             json.dumps(metadata, ensure_ascii=False) if metadata is not None else None
@@ -361,7 +367,7 @@ class Journal:
                     output,
                     timestamp,
                     timestamp,
-                    timestamp if status == "running" else None,
+                    started_at,
                     timestamp if status == "done" else None,
                     attempts,
                     reason if status == "failed" else None,

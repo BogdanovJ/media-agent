@@ -38,6 +38,7 @@ def write_result(directory, name, contents, *, exclusive=False):
 
 
 def run(source, directory, action, candidate, threads):
+    started = time.monotonic()
     identity = fingerprint(source)
     # Bind crash-left output to the exact source used before starting FFmpeg.
     intent = directory / "input.json"
@@ -58,8 +59,16 @@ def run(source, directory, action, candidate, threads):
     output_identity = fingerprint(output)
     if fingerprint(source) != identity:
         raise ValueError("Source changed during processing")
-    receipt = dict(source=str(source), action=action, candidate=str(candidate or ""),
-                   original=identity, verified=output_identity)
+    duration = max(0.0, time.monotonic() - started)
+    receipt = dict(
+        source=str(source),
+        action=action,
+        candidate=str(candidate or ""),
+        original=identity,
+        verified=output_identity,
+        duration_seconds=round(duration, 3),
+        threads=int(threads),
+    )
     write_result(directory, "validated.json", json.dumps(receipt))
 
 
