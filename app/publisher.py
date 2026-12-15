@@ -309,6 +309,75 @@ def plan_keep_seeding(torrent, entries, journal, root, archive):
             raise FileExistsError(expected)
     return [str(src) for src in selected]
 
+def format_duration(seconds):
+    """Human-friendly wall time: 45s / 12m 3s / 6h 14m / 1d 2h."""
+    total = max(0, int(round(float(seconds))))
+    days, rem = divmod(total, 86400)
+    hours, rem = divmod(rem, 3600)
+    minutes, secs = divmod(rem, 60)
+    if days:
+        return f"{days}d {hours}h" if hours else f"{days}d"
+    if hours:
+        return f"{hours}h {minutes}m" if minutes else f"{hours}h"
+    if minutes:
+        return f"{minutes}m {secs}s" if secs else f"{minutes}m"
+    return f"{secs}s"
+
+
+def format_compute(cpu_seconds):
+    """Human-friendly CPU time estimate from wall seconds × threads."""
+    total = max(0.0, float(cpu_seconds))
+    if total < 60:
+        return f"~{int(round(total))} CPU-s"
+    if total < 3600:
+        minutes = total / 60
+        value = int(round(minutes)) if abs(minutes - round(minutes)) < 0.05 else round(minutes, 1)
+        return f"~{value} CPU-min"
+    hours = total / 3600
+    value = int(round(hours)) if abs(hours - round(hours)) < 0.05 else round(hours, 1)
+    return f"~{value} CPU-h"
+
+
+def runtime_summary(files):
+    """Build Runtime/Compute line from worker metadata or job timestamps."""
+    durations = []
+    threads = None
+    for file in files:
+        meta = file.get("metadata") or {}
+        if meta.get("duration_seconds") is not None:
+            durations.append(float(meta["duration_seconds"]))
+            if meta.get("threads") is not None:
+                threads = int(meta["threads"])
+    if durations:
+        wall = sum(durations)
+        thr = threads if threads and threads > 0 else 1
+    else:
+        starts = []
+        ends = []
+        for file in files:
+            if file.get("started_at"):
+                starts.append(file["started_at"])
+            if file.get("completed_at"):
+                ends.append(file["completed_at"])
+            meta = file.get("metadata") or {}
+            if meta.get("threads") is not None:
+                threads = int(meta["threads"])
+        if not starts or not ends:
+            return ""
+        from datetime import datetime
+
+        def _parse(value):
+            return datetime.fromisoformat(value)
+
+        wall = max(0.0, (_parse(max(ends)) - _parse(min(starts))).total_seconds())
+        thr = threads if threads and threads > 0 else 1
+    unit = "thread" if thr == 1 else "threads"
+    return (
+        f"Runtime: {format_duration(wall)} · "
+        f"Compute: {format_compute(wall * thr)} ({thr} {unit})"
+    )
+
+
 def completion_summary(files, *, kept_seeding=False):
     actions = {"copy": "already compatible", "remux": "remuxed", "transcode": "transcoded"}
     counts = Counter()
@@ -334,7 +403,11 @@ def completion_summary(files, *, kept_seeding=False):
         if archived:
             unit = "original" if archived == 1 else "originals"
             result += f" · {archived} {unit} archived for 7 days"
-    return f"Source: {sources_text}\nProgress: scanned → {steps} → verified\n{result}"
+    summary = f"Source: {sources_text}\nProgress: scanned → {steps} → verified\n{result}"
+    timing = runtime_summary(files)
+    if timing:
+        summary += f"\n{timing}"
+    return summary
 
 
 def finalize_torrent(qbit, torrent, journal, download_root, quarantine_root, *,

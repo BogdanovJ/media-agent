@@ -1,6 +1,8 @@
 import json
 import logging
 import os
+from collections import Counter
+from datetime import datetime, timezone
 from pathlib import Path
 import shutil
 import time
@@ -17,13 +19,22 @@ from .notifier import NotificationDispatcher, TelegramNotifier, TelegramSettings
 from .metrics import MetricsState, start_metrics
 from .cleanup import cleanup_expired, reconcile_deleted_torrents
 from .qbit import Qbit
-from .publisher import SEEDING_STATES, finalize_torrent, publish_keep_seeding, repair_missing_payloads
+from .publisher import (
+    SEEDING_STATES,
+    finalize_torrent,
+    format_duration,
+    publish_keep_seeding,
+    repair_missing_payloads,
+)
 
 
 logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(message)s"
 )
 log = logging.getLogger("media-agent")
+
+# hash -> last logged extension summary; re-log only when the file set changes.
+_skip_non_video_seen = {}
 
 
 def approved(cfg, h):
@@ -32,6 +43,57 @@ def approved(cfg, h):
         raise ValueError("retirement_allow_hashes must be a list")
     return (cfg.get("process_enabled") and cfg.get("finalize_enabled")
             and (cfg.get("retire_all_completed") is True or h.lower() in {value.lower() for value in allowed}))
+
+
+def extension_summary(entries):
+    counts = Counter()
+    for entry in entries:
+        if entry.get("priority") == 0:
+            continue
+        suffix = Path(entry["name"]).suffix.lower() or "(none)"
+        counts[suffix] += 1
+    return ",".join(f"{suffix}:{count}" for suffix, count in sorted(counts.items()))
+
+
+def log_skip_non_video(torrent, entries):
+    torrent_hash = torrent["hash"]
+    summary = extension_summary(entries)
+    if _skip_non_video_seen.get(torrent_hash) == summary:
+        return
+    _skip_non_video_seen[torrent_hash] = summary
+    name = torrent.get("name") or ""
+    log.info(
+        "skip_non_video hash=%s name=%s extensions={%s}",
+        torrent_hash,
+        name,
+        summary,
+    )
+
+
+def _job_age(job):
+    stamp = job.get("started_at") or job.get("created_at") or job.get("updated_at")
+    if not stamp:
+        return "?"
+    try:
+        started = datetime.fromisoformat(stamp)
+        if started.tzinfo is None:
+            started = started.replace(tzinfo=timezone.utc)
+        return format_duration((datetime.now(timezone.utc) - started).total_seconds())
+    except ValueError:
+        return "?"
+
+
+def log_worker_heartbeat(h, lib, job, directory, action):
+    partials = sorted(directory.glob("*.partial.mp4"))
+    partial_size = partials[0].stat().st_size if partials else 0
+    log.info(
+        "worker heartbeat hash=%s file=%s action=%s partial=%d age=%s",
+        h,
+        lib.name,
+        action,
+        partial_size,
+        _job_age(job),
+    )
 
 
 def process_file(h, src, cfg, journal, root, quarantine_root=None):
@@ -117,20 +179,26 @@ def process_file(h, src, cfg, journal, root, quarantine_root=None):
     if not receipt.exists() and candidate is None and shutil.disk_usage(directory).free < cfg["min_free_bytes"]:
         journal.put(h, str(lib), "blocked", action, "Insufficient free space")
         return
-    descriptor = dict(work=True, candidate=str(candidate or ""))
+    threads = int(cfg.get("ffmpeg_threads") or 2)
+    descriptor = dict(work=True, candidate=str(candidate or ""), threads=threads)
     if status != "queued":
         journal.put(h, str(lib), "queued", action, reason, metadata=descriptor)
+        job = journal.get(h, str(lib)) or job
     try:
         if not receipt.exists():
             if cfg.get("worker_jobs", False):
+                if status == "queued":
+                    log_worker_heartbeat(h, lib, job, directory, action)
                 submit(root, directory, source_file, action, candidate)
                 return
-            worker.run(source_file, directory, action, candidate, cfg["ffmpeg_threads"])
+            worker.run(source_file, directory, action, candidate, threads)
         result = json.loads(receipt.read_text())
         if (result["source"], result["action"], result["candidate"]) != (
             str(source_file), action, descriptor["candidate"]
         ):
             raise ValueError("Staged result belongs to different work")
+        if result.get("threads") is None:
+            result["threads"] = threads
         journal.put(
             h, str(lib), "validated", action, "Media validated; awaiting torrent retirement",
             str(candidate or directory / "output.mp4"), metadata=result,
@@ -158,12 +226,13 @@ def process_torrent(q, t, cfg, journal):
             return  # Single-video retirement is terminal.
 
     try:
-        selected = sources(t, q.files(h), root, quarantine_root)
+        entries = q.files(h)
+        selected = sources(t, entries, root, quarantine_root)
     except Exception:
         log.exception("Torrent selection error; leaving in qBittorrent: %s", h)
         return
     if not selected:
-        log.info("skip_non_video hash=%s", h)
+        log_skip_non_video(t, entries)
         return
     for src in selected:
         process_file(h, src, cfg, journal, root, quarantine_root)
