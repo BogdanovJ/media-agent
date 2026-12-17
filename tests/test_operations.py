@@ -81,8 +81,11 @@ def test_retried_message_explains_uncertainty_with_stable_id(journal):
     notifier.send.return_value = True
     dispatcher.dispatch()
     retry = notifier.send.call_args.args[1]
-    event_id = journal.db.execute('SELECT event_id FROM notification_outbox').fetchone()[0]
-    assert f'Media Agent #{event_id}' in first and f'Media Agent #{event_id}' in retry
+    notice_id = journal.db.execute(
+        'SELECT notice_id FROM notification_outbox'
+    ).fetchone()[0]
+    assert notice_id == 1
+    assert f'Media Agent #{notice_id}' in first and f'Media Agent #{notice_id}' in retry
     assert 'possible duplicate' not in first
     assert 'possible duplicate' in retry and 'Attempt 2' in retry
 
