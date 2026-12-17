@@ -109,7 +109,11 @@ def format_notice(item):
               "interrupted": "Interrupted"}
     state = labels.get(item["event"], item["event"])
     attempt = item["attempts"]
-    header = f"<b>Media Agent #{item['event_id']} · {escape(state)}</b>"
+    # notice_id is the fresh Telegram counter; fall back for pre-migration rows.
+    number = item.get("notice_id")
+    if number is None:
+        number = item["event_id"]
+    header = f"<b>Media Agent #{number} · {escape(state)}</b>"
     delivery = f"Attempt {attempt}" + (" · possible duplicate" if attempt > 1 else "")
     lines = item["message"].split("\n", 2)
     if len(lines) < 2 or not lines[0].startswith("Torrent: ") or not lines[1].startswith("Source: "):

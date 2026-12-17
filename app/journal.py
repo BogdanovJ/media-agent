@@ -156,11 +156,28 @@ class Journal:
                 last_error TEXT
             )
             """)
+        outbox_columns = {
+            row[1] for row in self.db.execute("PRAGMA table_info(notification_outbox)")
+        }
+        if "notice_id" not in outbox_columns:
+            self.db.execute(
+                "ALTER TABLE notification_outbox ADD COLUMN notice_id INTEGER"
+            )
         self.db.execute("""
             CREATE INDEX IF NOT EXISTS idx_outbox_pending
             ON notification_outbox(available_at, event_id)
             WHERE delivered_at IS NULL
             """)
+        # Fresh Telegram display counter; not seeded from events AUTOINCREMENT.
+        self.db.execute("""
+            CREATE TABLE IF NOT EXISTS notification_seq (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                value INTEGER NOT NULL
+            )
+            """)
+        self.db.execute(
+            "INSERT OR IGNORE INTO notification_seq (id, value) VALUES (1, 0)"
+        )
 
         self.db.execute("""
             CREATE TABLE IF NOT EXISTS retirements (
@@ -244,15 +261,30 @@ class Journal:
             message = f"Torrent: {torrent_hash or '-'}\nSource: {source or '-'}"
             if detail:
                 message += f"\n{detail}"
+            notice_id = self._next_notice_id()
             self.db.execute(
                 """
                 INSERT INTO notification_outbox
-                    (event_id, event, message, created_at)
-                VALUES (?, ?, ?, ?)
+                    (event_id, event, message, created_at, notice_id)
+                VALUES (?, ?, ?, ?, ?)
                 """,
-                (event_id, event, message, now()),
+                (event_id, event, message, now(), notice_id),
             )
         return event_id
+
+    def _next_notice_id(self):
+        """Allocate the next Telegram display number (starts at 1 after deploy)."""
+        updated = self.db.execute(
+            "UPDATE notification_seq SET value = value + 1 WHERE id = 1"
+        )
+        if updated.rowcount != 1:
+            self.db.execute(
+                "INSERT INTO notification_seq (id, value) VALUES (1, 1)"
+            )
+            return 1
+        return self.db.execute(
+            "SELECT value FROM notification_seq WHERE id = 1"
+        ).fetchone()[0]
 
     def event(
         self,
@@ -379,12 +411,16 @@ class Journal:
                 self.db.rollback()
                 raise RuntimeError("Job state changed during update; protected state preserved")
 
+            # Unchanged status+reason: update jobs only; do not burn events.id.
+            if previous is not None and (previous[0], previous[2]) == (status, reason):
+                return
+
             self._insert_event(
                 torrent_hash,
                 source,
                 status,
                 reason,
-                notify=previous is None or (previous[0], previous[2]) != (status, reason),
+                notify=True,
             )
 
 
@@ -531,7 +567,7 @@ class Journal:
             self.db.execute("BEGIN IMMEDIATE")
             cursor = self.db.execute(
                 """
-                SELECT event_id, event, message, attempts
+                SELECT event_id, event, message, attempts, notice_id
                 FROM notification_outbox
                 WHERE delivered_at IS NULL AND available_at <= ?
                 ORDER BY available_at, event_id LIMIT 1
@@ -549,8 +585,14 @@ class Journal:
                 """,
                 (token, timestamp + lease_seconds, row[0]),
             )
-        return dict(event_id=row[0], event=row[1], message=row[2],
-                    attempts=row[3] + 1, claim_token=token)
+        return dict(
+            event_id=row[0],
+            event=row[1],
+            message=row[2],
+            attempts=row[3] + 1,
+            claim_token=token,
+            notice_id=row[4],
+        )
 
     def finish_notification(self, event_id, claim_token, *, delivered,
                             retry_at=0):

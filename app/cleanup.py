@@ -168,21 +168,24 @@ def reconcile_deleted_torrents(qbit, cfg, journal):
                     missing = False
                     removed += 1
             timestamp = now()
+            # Already purged: still remove stray library files above, but do not
+            # re-insert cleanup_soft_missing every poll (that burned events.id).
+            if job['status'] == 'purged':
+                continue
             with journal.db:
-                if job['status'] != 'purged':
-                    journal.db.execute(
-                        """UPDATE jobs SET status='purged', reason=?, purged_at=?, updated_at=?
-                           WHERE torrent_hash=? AND source=? AND status!=?""",
-                        (
-                            'Library output removed after torrent delete-with-files'
-                            if not missing else 'Library output already missing after torrent delete-with-files',
-                            timestamp,
-                            timestamp,
-                            torrent_hash,
-                            source,
-                            'purged',
-                        ),
-                    )
+                journal.db.execute(
+                    """UPDATE jobs SET status='purged', reason=?, purged_at=?, updated_at=?
+                       WHERE torrent_hash=? AND source=? AND status!=?""",
+                    (
+                        'Library output removed after torrent delete-with-files'
+                        if not missing else 'Library output already missing after torrent delete-with-files',
+                        timestamp,
+                        timestamp,
+                        torrent_hash,
+                        source,
+                        'purged',
+                    ),
+                )
                 journal._insert_event(
                     torrent_hash,
                     source,

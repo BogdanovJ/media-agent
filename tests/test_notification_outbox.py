@@ -46,10 +46,12 @@ def test_repeated_status_suppressed_but_new_failure_queued(journal):
     journal.put('hash', '/movie', 'failed', reason='first')
     journal.put('hash', '/movie', 'failed', reason='first')
     assert len(rows(journal)) == 1
+    assert journal.db.execute('SELECT COUNT(*) FROM events').fetchone()[0] == 1
     journal.put('hash', '/movie', 'failed', reason='different')
     journal.put('hash', '/movie', 'running')
     journal.put('hash', '/movie', 'failed', reason='different')
     assert len(rows(journal)) == 3
+    assert [row['notice_id'] for row in rows(journal)] == [1, 2, 3]
 
 
 def test_outbox_insert_failure_rolls_back_job_and_event(journal):

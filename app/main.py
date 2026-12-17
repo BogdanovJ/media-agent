@@ -118,7 +118,8 @@ def process_file(h, src, cfg, journal, root, quarantine_root=None):
     ):
         relocated = src if src.is_file() else quarantine_root / h.lower() / lib.relative_to(root)
         if not relocated.is_file():
-            journal.put(h, str(lib), "missing", reason="Relocated original not found")
+            if status != "missing" or job.get("reason") != "Relocated original not found":
+                journal.put(h, str(lib), "missing", reason="Relocated original not found")
             return
         action = job.get("action") or ("copy" if lib.suffix.lower() == ".mp4" else "remux")
         meta = dict(job.get("metadata") or {})
@@ -137,7 +138,8 @@ def process_file(h, src, cfg, journal, root, quarantine_root=None):
 
     source_file = lib if lib.is_file() else src
     if not source_file.is_file():
-        journal.put(h, str(lib), "missing", reason="Source not found")
+        if status != "missing" or job.get("reason") != "Source not found":
+            journal.put(h, str(lib), "missing", reason="Source not found")
         return
     candidate = None
     if status == "done" and job["output"] != str(lib):
@@ -157,7 +159,13 @@ def process_file(h, src, cfg, journal, root, quarantine_root=None):
             candidate = source_file
     if action == "review" or not cfg["process_enabled"]:
         if status != "done":
-            journal.put(h, str(lib), "review" if action == "review" else "planned", action, reason)
+            new_status = "review" if action == "review" else "planned"
+            if (
+                status != new_status
+                or job.get("action") != action
+                or job.get("reason") != reason
+            ):
+                journal.put(h, str(lib), new_status, action, reason)
         return
     if candidate is not None:
         allowed = {legacy_path(lib), lib, source_file}
@@ -177,7 +185,12 @@ def process_file(h, src, cfg, journal, root, quarantine_root=None):
         journal.put(h, str(lib), "review", action, failure.read_text()[:1000])
         return
     if not receipt.exists() and candidate is None and shutil.disk_usage(directory).free < cfg["min_free_bytes"]:
-        journal.put(h, str(lib), "blocked", action, "Insufficient free space")
+        if (
+            status != "blocked"
+            or job.get("action") != action
+            or job.get("reason") != "Insufficient free space"
+        ):
+            journal.put(h, str(lib), "blocked", action, "Insufficient free space")
         return
     threads = int(cfg.get("ffmpeg_threads") or 2)
     descriptor = dict(work=True, candidate=str(candidate or ""), threads=threads)
