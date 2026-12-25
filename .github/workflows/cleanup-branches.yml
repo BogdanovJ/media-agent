@@ -1,0 +1,62 @@
+name: Cleanup branches
+
+on:
+  pull_request:
+    types: [closed]
+  schedule:
+    - cron: "20 7 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: read
+
+jobs:
+  cleanup:
+    name: Delete merged branches
+    runs-on: ubuntu-latest
+    steps:
+      - name: Delete branches whose pull requests are merged
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          default_branch="$(gh api "repos/${REPO}" --jq .default_branch)"
+          mapfile -t branches < <(gh api --paginate "repos/${REPO}/branches" --jq '.[].name')
+          mapfile -t open_heads < <(gh pr list --repo "$REPO" --state open --limit 200 --json headRefName --jq '.[].headRefName')
+          mapfile -t merged_heads < <(gh pr list --repo "$REPO" --state merged --limit 200 --json headRefName --jq '.[].headRefName')
+
+          is_listed() {
+            local needle="$1"
+            shift
+            local item
+            for item in "$@"; do
+              if [ "$item" = "$needle" ]; then
+                return 0
+              fi
+            done
+            return 1
+          }
+
+          deleted=0
+          for branch in "${branches[@]}"; do
+            if [ "$branch" = "$default_branch" ]; then
+              echo "keep ${branch} (default)"
+              continue
+            fi
+            if is_listed "$branch" "${open_heads[@]+"${open_heads[@]}"}"; then
+              echo "keep ${branch} (open pull request)"
+              continue
+            fi
+            if ! is_listed "$branch" "${merged_heads[@]+"${merged_heads[@]}"}"; then
+              echo "keep ${branch} (no merged pull request)"
+              continue
+            fi
+            echo "delete ${branch}"
+            gh api --method DELETE "repos/${REPO}/git/refs/heads/${branch}"
+            deleted=$((deleted + 1))
+          done
+
+          echo "Deleted ${deleted} merged branch(es)."

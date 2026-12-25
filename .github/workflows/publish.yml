@@ -113,10 +113,54 @@ jobs:
             exit 0
           fi
 
+          version_still_listed() {
+            local id="$1"
+            local listed
+            if ! listed="$(gh api \
+              -H "Accept: application/vnd.github+json" \
+              "/user/packages/container/${PACKAGE_NAME}/versions" \
+              --paginate)"; then
+              echo "Could not re-list package versions after a failed delete."
+              exit 1
+            fi
+            printf '%s\n' "$listed" | python3 -c '
+          import json, sys
+          wanted = sys.argv[1]
+          raw = sys.stdin.read().strip()
+          decoder = json.JSONDecoder()
+          idx = 0
+          while idx < len(raw):
+              while idx < len(raw) and raw[idx].isspace():
+                  idx += 1
+              if idx >= len(raw):
+                  break
+              obj, end = decoder.raw_decode(raw, idx)
+              items = obj if isinstance(obj, list) else [obj]
+              if any(str(item.get("id")) == wanted for item in items):
+                  raise SystemExit(0)
+              idx = end
+          raise SystemExit(1)
+          ' "$id"
+          }
+
           for version_id in "${version_ids[@]}"; do
             echo "Deleting package version ${version_id}"
-            gh api \
+            if delete_err="$(gh api \
               --method DELETE \
               -H "Accept: application/vnd.github+json" \
-              "/user/packages/container/${PACKAGE_NAME}/versions/${version_id}"
+              "/user/packages/container/${PACKAGE_NAME}/versions/${version_id}" 2>&1)"; then
+              echo "Deleted package version ${version_id}"
+              continue
+            fi
+            printf '%s\n' "$delete_err"
+            if printf '%s' "$delete_err" | grep -q 'HTTP 404'; then
+              if version_still_listed "$version_id"; then
+                echo "GitHub still lists package version ${version_id}, but delete returned 404."
+                echo "Deleting a GHCR version needs Admin. Open the media-agent package settings, Manage Actions access, and set this repository to Admin. Write is enough to publish and list versions, and not enough to delete them."
+                exit 1
+              fi
+              echo "skip ${version_id} (already gone)"
+              continue
+            fi
+            exit 1
           done
