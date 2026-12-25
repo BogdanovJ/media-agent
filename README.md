@@ -37,6 +37,8 @@ Conflicts, incomplete selections, shared files and API failures block finalizati
 Set `retire_all_completed: true` to publish all eligible torrents. Otherwise use
 `retirement_allow_hashes` for individual approvals. Re-added or revised packs must pass the
 same checks. A completed single-video retirement is never replayed automatically.
+A finished keep-seeding pack is skipped on later polls while the published
+library files remain; only a newly selected video can publish again.
 
 With `worker_jobs: true`, the singleton controller owns the existing journal PVC and submits
 named Kubernetes Jobs. The namespace quota admits at most two Jobs. Each worker has a two-CPU

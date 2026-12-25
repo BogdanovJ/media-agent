@@ -310,6 +310,65 @@ def test_user_delete_with_files_removes_library(journal, tmp_path):
         assert journal.status(H, str(source)) == "purged"
 
 
+def _done_notice_count(journal):
+    return journal.db.execute(
+        "SELECT COUNT(*) FROM events WHERE event='done'"
+    ).fetchone()[0]
+
+
+def test_partial_selection_repoll_does_not_renotify(journal, tmp_path):
+    """Last three selected files publish once; later polls must stay quiet."""
+    from app import main as app_main
+
+    root = tmp_path / "downloads"
+    root.mkdir()
+    archive = root / "deleted"
+    names = [
+        "Pack/E01.mkv",
+        "Pack/E02.mkv",
+        "Pack/E03.mkv",
+        "Pack/E04.mkv",
+        "Pack/E05.mkv",
+        "Pack/E06.mkv",
+    ]
+    entries, sources = validated_pair(root, journal, names[3:])
+    entries = (
+        [{"name": name, "priority": 0} for name in names[:3]]
+        + entries
+    )
+    torrent = ready_torrent(root)
+    qbit = stub_qbit(torrent, entries)
+    cfg = dict(
+        download_root=str(root),
+        quarantine_root=str(archive),
+        process_enabled=True,
+        finalize_enabled=True,
+        cleanup_enabled=True,
+        retire_all_completed=True,
+        review_over_bytes=10**12,
+        min_free_bytes=1,
+        ffmpeg_threads=1,
+    )
+
+    app_main.process_torrent(qbit, torrent, cfg, journal)
+    assert _done_notice_count(journal) == 1
+    for source in sources:
+        assert journal.status(H, str(source)) == "done"
+        assert source.with_suffix(".mp4").is_file()
+
+    live = dict(hash=H, save_path=qbit._live["save_path"])
+    app_main.process_torrent(qbit, live, cfg, journal)
+    app_main.process_torrent(qbit, live, cfg, journal)
+
+    assert _done_notice_count(journal) == 1
+    for source in sources:
+        assert journal.status(H, str(source)) == "done"
+        assert journal.get(H, str(source))["reason"] != "Adopted published library output"
+    assert journal.db.execute(
+        "SELECT COUNT(*) FROM notification_outbox WHERE event='done'"
+    ).fetchone()[0] == 1
+
+
 def test_growing_pack_adopts_library_and_publishes_new_episode(journal, tmp_path, monkeypatch):
     from app import main as app_main
 
@@ -379,6 +438,11 @@ def test_growing_pack_adopts_library_and_publishes_new_episode(journal, tmp_path
     assert journal.status(H, str(lib_new)) == "done"
     qbit.remove_record_only.assert_not_called()
     assert qbit.set_location.called
+    notices = _done_notice_count(journal)
+    app_main.process_torrent(qbit, dict(hash=H, save_path=qbit._live["save_path"]), cfg, journal)
+    assert _done_notice_count(journal) == notices
+    assert journal.status(H, str(sources[0])) == "done"
+    assert journal.status(H, str(lib_new)) == "done"
 
 
 def test_single_video_still_uses_finalize(journal, tmp_path, monkeypatch):

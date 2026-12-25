@@ -216,6 +216,8 @@ def _job_ready_for_publish(job, src):
         raise ValueError(f"Incomplete media job: {src}")
     if job["status"] == "validated":
         return
+    if job["status"] == "done" and (job.get("metadata") or {}).get("relocated"):
+        return
     if job["status"] == "quarantined" and (job.get("metadata") or {}).get("relocated"):
         return
     raise ValueError(f"Incomplete media job: {src}")

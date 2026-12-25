@@ -104,6 +104,13 @@ def process_file(h, src, cfg, journal, root, quarantine_root=None):
     playable = library_final(src, root, quarantine_root)
     job = journal.get(h, str(lib)) or {}
     status = job.get("status")
+    if status == "done":
+        # Keep-seeding publishes leave jobs done with a relocated original.
+        # Later polls skip while the published library file is still present.
+        meta = job.get("metadata") or {}
+        library = Path(meta.get("library") or job.get("output") or "")
+        if meta.get("relocated") and library.is_file():
+            return
     if status == "review":
         # Re-evaluate legacy MP4s once under the chapter-aware validation rule.
         if job["reason"] != "Output does not meet the Samsung MP4 profile" or not (job.get("metadata") or {}).get("work"):
@@ -250,15 +257,18 @@ def process_torrent(q, t, cfg, journal):
     for src in selected:
         process_file(h, src, cfg, journal, root, quarantine_root)
     libraries = [library_source(src, root, quarantine_root) for src in selected]
-    if approved(cfg, h) and libraries and all(
-        journal.status(h, str(path)) == "validated" for path in libraries
-    ):
-        if len(libraries) == 1:
+    statuses = [journal.status(h, str(path)) for path in libraries]
+    if approved(cfg, h) and libraries:
+        if len(libraries) == 1 and statuses == ["validated"]:
             finalize_torrent(
                 q, t, journal, root, quarantine_root,
                 finalize_enabled=True, allow_torrent_retirement=True,
             )
-        else:
+        elif (
+            len(libraries) > 1
+            and all(status in ("validated", "done") for status in statuses)
+            and any(status == "validated" for status in statuses)
+        ):
             publish_keep_seeding(
                 q, t, journal, root, quarantine_root,
                 finalize_enabled=True, allow_torrent_retirement=True,
